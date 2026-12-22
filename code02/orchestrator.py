@@ -1,0 +1,403 @@
+"""Single-loop orchestrator.
+
+Flow: wake-word strip -> deterministic fast paths (time/calc/platform)
+-> LLM tool loop (<= max_steps, repeat-call guard, cancel flag)
+-> save conversation. Single-flight: a newer user turn supersedes a
+stale running turn instead of answering twice (DEWARAJ pattern).
+Events are reported via on_event(kind, payload) for the HUD/CLI:
+kinds: state, log, tool, reply.
+"""
+from __future__ import annotations
+
+import re
+import threading
+from typing import Callable
+
+from .blueprint import Blueprint
+from .providers import ProviderRouter, ProviderUnavailable
+
+EventFn = Callable[[str, str], None]
+
+_WAKE_RE = re.compile(r"^\s*(?:hey\s+|hi\s+|hello\s+)?(02|zero\s*two|o2)[,:\s]+", re.IGNORECASE)
+
+
+def strip_wake(text: str) -> str:
+    return _WAKE_RE.sub("", text).strip()
+
+
+def _web_query(low: str) -> str | None:
+    """Route news/web questions to the search tool deterministically:
+    'latest cybersecurity news', 'search for flights', 'news about X'."""
+    text = low.strip().rstrip(".!?")
+    patterns = [
+        r"(?:latest|current|recent)\s+(.+?)(?:\s+news)?$",
+        r"(?:search for|google|look up)\s+(.+)$",
+        r"news\s+(?:about|on)\s+(.+)$",
+        r"headlines(?:\s+(?:about|on|for)\s+(.+))?$",
+        r"(.+?)\s+news$",
+    ]
+    for pattern in patterns:
+        match = re.search(pattern, text)
+        if match:
+            query = match.group(1).strip() if match.lastindex else ""
+            query = re.sub(r"\s+news$", "", query).strip()
+            query = re.sub(r"^(the|a|an)\s+", "", query)
+            if query and "file" not in query and len(query) >= 3:
+                return query
+    return None
+
+
+def _news_reply(tool_text: str, topic: str) -> str:
+    """Build a speakable headlines reply from web_search tool output."""
+    titles = []
+    for line in tool_text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("- ") and not stripped.startswith("- http"):
+            titles.append(stripped[2:].strip())
+    titles = [t for t in titles if t][:4]
+    if not titles:
+        return f"I couldn't find fresh news about {topic} right now."
+    joined = ". ".join(t.rstrip(".") for t in titles)
+    return f"Latest news on {topic}: {joined}. Full links are in the activity log."
+
+
+def _calc_expression(low: str) -> str | None:
+    """Extract a calculator expression from natural phrasing, including
+    spoken operators: 'calculate 12 times 30', 'what is 5 plus 5'."""
+    match = re.search(r"(?:calculate|compute)\s+(.+)$", low) \
+        or re.search(r"what is\s+([0-9].*)$", low)
+    expr_text = match.group(1) if match else None
+    if not expr_text:
+        m2 = re.search(r"([0-9][0-9+\-*/(). ]*"
+                       r"(?:times|plus|minus|divided by|multiplied by)"
+                       r"[0-9+\-*/(). ]*)", low)
+        expr_text = m2.group(1) if m2 else None
+    if not expr_text:
+        return None
+    expr = expr_text
+    for word, sym in (("divided by", "/"), ("multiplied by", "*"), ("times", "*"),
+                      ("multiply", "*"), ("plus", "+"), ("minus", "-"), ("divided", "/")):
+        expr = re.sub(rf"\b{word}\b", sym, expr)
+    # Reject if letters survive operator-word removal: "100 dollars in
+    # rupees" is a knowledge question, not arithmetic — never hijack it.
+    residue = re.sub(r"[^0-9+\-*/(). ]", "", expr)
+    if re.search(r"[a-z]", expr) and residue.strip() != expr.strip().strip(" "):
+        # letters remain that are not part of the expression itself
+        if re.search(r"[a-z]{2,}", re.sub(r"[+\-*/().0-9 ]", "", expr)):
+            return None
+    expr = residue.strip()
+    if not any(ch.isdigit() for ch in expr):
+        return None
+    if not re.fullmatch(r"[0-9+\-*/(). ]+", expr):
+        return None
+    return expr
+
+
+def extract_complete_sentences(buffer: str) -> tuple[list[str], str]:
+    """Split off finished sentences; keep the partial tail buffered.
+    Decimals like 3.14 are not sentence boundaries."""
+    sentences: list[str] = []
+    pos = 0
+    for match in re.finditer(r"[^.!?]+(?:\.\d+[^.!?]*)*[.!?]+", buffer):
+        sent = match.group(0).strip()
+        if sent:
+            sentences.append(sent)
+        pos = match.end()
+    return sentences, buffer[pos:]
+
+
+def _open_target(low: str) -> str | None:
+    """'open firefox' / 'can you open my firefox' -> 'firefox'."""
+    match = re.match(
+        r"^(?:hey 02[,\s]+)?(?:can you\s+|please\s+)?(?:open|launch|start)\s+"
+        r"(?:my\s+|the\s+)?(.+)$", low.strip().rstrip(".!?"))
+    if not match:
+        return None
+    return match.group(1).strip() or None
+
+
+def _play_youtube_query(low: str) -> str | None:
+    """'play a song on youtube' / 'play tamil songs on youtube' -> query."""
+    match = re.search(r"play\s+(?:a\s+|some\s+|any\s+)?(.+?)\s+on\s+youtube", low)
+    return match.group(1).strip() if match else None
+
+
+def _play_song_query(low: str) -> str | None:
+    """'play tamil songs on youtube' / 'i told you say any songs' -> query."""
+    yt = _play_youtube_query(low)
+    if yt:
+        return yt
+    if ("song" in low or "music" in low) and any(
+            v in low for v in ("play", "player", "say", "sing")):
+        stop = {"i", "told", "you", "play", "player", "say", "sing", "a", "any",
+                "some", "on", "youtube", "for", "me", "the", "please", "can", "to",
+                "in", "it", "that", "this"}
+        words = [w for w in re.findall(r"[a-z0-9]+", low) if w not in stop]
+        return " ".join(words) or None
+    return None
+
+
+def _close_target(low: str) -> str | None:
+    """'close chrome' / 'can you close the chrome browser' -> 'chrome'."""
+    match = re.match(r"^(?:hey 02[,\s]+)?(?:can you\s+|please\s+)?close\s+"
+                     r"(?:my\s+|the\s+)?(.+)$", low.strip().rstrip(".!?"))
+    return match.group(1).strip() if match else None
+
+
+_VAGUE_REPLIES = {
+    "whatever", "whatever it is", "anything", "anything is fine", "okay",
+    "ok", "yeah", "yes", "no", "sure", "fine", "nothing", "never mind",
+    "nevermind", "forget it", "don't care", "dont care", "doesn't matter",
+    "doesnt matter", "either", "both", "surprise me", "your choice",
+    "you decide", "up to you", "i don't know", "i dont know", "no idea",
+    "not sure", "maybe", "perhaps",
+}
+
+
+def _is_vague_reply(text: str) -> bool:
+    """True for content-free conversational replies that must get a
+    short clarifying answer, never a tool-loop guess ("whatever it is",
+    "okay", "yeah"). Live-log: these burned all 6 tool steps."""
+    clean = re.sub(r"[^a-z0-9' ]", " ", (text or "").lower())
+    clean = re.sub(r"\s+", " ", clean).strip()
+    if clean in _VAGUE_REPLIES:
+        return True
+    return len(clean.split()) <= 2 and clean in _VAGUE_REPLIES
+
+
+def _is_profile_login(low: str) -> bool:
+    """'login with the first profile' — also common Whisper garbles
+    ('first preferred', 'first two profiles')."""
+    return bool(
+        re.search(r"first\s+(?:\w+\s+)?(?:profiles?|preferred|preference)\b", low)
+        and re.search(r"(login|log in|sign in)", low)
+    )
+
+
+class Orchestrator:
+    def __init__(self, memory, registry, router: ProviderRouter,
+                 blueprint: Blueprint | None = None, on_event: EventFn | None = None) -> None:
+        self.memory = memory
+        self.registry = registry
+        self.router = router
+        self.blueprint = blueprint or Blueprint()
+        self.on_event = on_event or (lambda kind, payload: None)
+        self._epoch = 0
+        self._lock = threading.Lock()
+        self.cancel_event = threading.Event()
+        self.on_sentence: Callable[[str], None] | None = None  # streaming TTS hook
+
+    # -- events ---------------------------------------------------------
+    def _state(self, state: str) -> None:
+        self.on_event("state", state)
+
+    def _log(self, text: str) -> None:
+        self.on_event("log", text)
+
+    # -- main entry -------------------------------------------------------
+    def run(self, text: str, session: str = "cli") -> str:
+        with self._lock:
+            self._epoch += 1
+            my_epoch = self._epoch
+        self.cancel_event.clear()
+        user_text = strip_wake(text)
+        if not user_text:
+            return ""
+        memory = self.memory
+        user_msg_id = memory.add_message(session, "user", user_text)
+        self._log(f"You: {user_text}")
+
+        reply = self._fast_path(user_text, session, my_epoch)
+        if reply is None:
+            try:
+                reply = self._llm_loop(user_text, session, my_epoch)
+            except ProviderUnavailable as exc:
+                reply = f"I couldn't reach any model right now. {exc}"
+            except Exception as exc:  # noqa: BLE001 - honest failure, never crash the loop
+                reply = f"Something went wrong while answering: {exc}"
+
+        if my_epoch != self._epoch:
+            memory.delete_message(user_msg_id)  # no orphan user turns
+            return ""  # superseded by a newer turn
+        memory.add_message(session, "assistant", reply)
+        self._state("IDLE")
+        self.on_event("reply", reply)
+        return reply
+
+    # -- deterministic fast paths -----------------------------------------
+    def _fast_path(self, text: str, session: str, epoch: int) -> str | None:
+        low = text.lower().strip()
+        clean_low = re.sub(r"[.!?]+$", "", low).strip()
+        # instant social answers — never wait on the LLM for these
+        if re.fullmatch(r"(hi|hello|hey|hi 02|hello 02|hey 02)", clean_low):
+            when = self._run_tool("get_current_time", {}, session, epoch)
+            when = re.sub(r"^(done|unverified|failed):\s*", "", when).strip()
+            name = self.memory.list_facts().get("name", "")
+            greeting = f"Hello {name}." if name else "Hello boss."
+            return f"{greeting} It is {when}." if when else greeting
+        if "who are you" in low or "your name" in low or "what are you" in low:
+            return ("I am 02.")
+        if clean_low.startswith(("thank you", "thanks")):
+            return "Anytime, boss."
+        if clean_low in ("bye", "goodbye", "bye 02", "goodbye 02"):
+            return "Goodbye, boss. Standing by."
+        # time/date in natural phrasings: "what is your time now",
+        # "how is the time", "what is the date today" — never hit the LLM.
+        if "date" in low or ("time" in low and any(
+                w in low for w in ("what", "how", "current", "now", "tell"))):
+            return self._run_tool("get_current_time", {}, session, epoch)
+        calc_expr = _calc_expression(low)
+        if calc_expr:
+            return self._run_tool("calculator", {"expression": calc_expr}, session, epoch)
+        web_q = _web_query(low)
+        if web_q:
+            result = self._run_tool("web_search", {"query": web_q}, session, epoch)
+            return _news_reply(result, web_q)
+        if re.search(r"\b(what time|current time|date and time)\b", low):
+            return self._run_tool("get_current_time", {}, session, epoch)
+        if "platform" in low or "which os" in low or "operating system" in low:
+            return self._run_tool("get_platform_info", {}, session, epoch)
+        if low.strip() in ("stop music", "stop song", "stop the music", "stop playing") \
+                or low.startswith("stop music") or low.startswith("stop the music"):
+            return self._run_tool("stop_music", {}, session, epoch)
+        song_query = _play_song_query(low)
+        if song_query:
+            return self._run_tool("play_song", {"query": song_query}, session, epoch)
+        open_name = _open_target(low)
+        if open_name:
+            return self._run_tool("open_app", {"name": open_name}, session, epoch)
+        if "first profile" in low and ("login" in low or "sign in" in low or "profile" in low):
+            return self._run_tool("login_first_profile", {}, session, epoch)
+        if _is_profile_login(low):
+            return self._run_tool("login_first_profile", {}, session, epoch)
+        close_name = _close_target(low)
+        if close_name:
+            if close_name in ("window", "this window", "it", "that"):
+                return "Tell me which app to close, like: close Chrome."
+            if close_name in ("tab", "this tab", "current tab", "chrome tab"):
+                self._run_tool("focus_window", {"title": "chrome"}, session, epoch)
+                return self._run_tool("press_key", {"keys": "ctrl+w"}, session, epoch)
+            return self._run_tool("close_app", {"name": close_name}, session, epoch)
+        return None
+
+    # -- LLM tool loop ------------------------------------------------------
+    def _llm_loop(self, user_text: str, session: str, epoch: int) -> str:
+        self._state("THINKING")
+        history = self.memory.recent(session, limit=6)
+        messages: list[dict] = [
+            {"role": "system",
+             "content": self.blueprint.system_prompt + "\n\n" + self.memory.facts_prompt_block()},
+        ]
+        messages.extend(history[:-1])  # recent() already ends with current user msg
+        messages.append({"role": "user", "content": user_text})
+        # Vague/short replies ("whatever it is", "okay", "yeah") must be
+        # answered conversationally — never sent into the tool loop where
+        # the model guesses actions and burns all steps (live-log loop).
+        if _is_vague_reply(user_text):
+            try:
+                resp = self.router.chat(messages, [], user_text=user_text, think=False)
+                vague = (resp.content or "").strip()
+            except Exception:  # noqa: BLE001 - fall back to a canned line
+                vague = ""
+            if vague:
+                if self.on_sentence:
+                    from .voice import chunk_sentences
+
+                    for sent in chunk_sentences(vague):
+                        self.on_sentence(sent)
+                return vague
+            return "Got it. What would you like me to do?"
+        tools = self.registry.definitions(short=True, query=user_text, limit=8)
+        called: set[tuple[str, str]] = set()
+        stream_buffer = ""
+
+        def _on_delta(delta: str) -> None:
+            nonlocal stream_buffer
+            stream_buffer += delta
+            sentences, stream_buffer = extract_complete_sentences(stream_buffer)
+            if self.on_sentence:
+                for sent in sentences:
+                    self.on_sentence(sent)
+
+        for _step in range(self.blueprint.parameters.get("max_steps", 6) or 6):
+            if epoch != self._epoch or self.cancel_event.is_set():
+                return ""
+            # Voice/streaming turns: no-think (reasoning stall measured at
+            # ~25s with empty content; answers in ~0.3s). Tool rounds keep
+            # default thinking; the empty-content retry below backstops it.
+            if self.on_sentence:
+                response = self.router.chat_stream(
+                    messages, tools, user_text=user_text, on_delta=_on_delta,
+                    think=False)
+            else:
+                response = self.router.chat(
+                    messages, tools, user_text=user_text, think=False)
+            if not response.has_tool_calls:
+                content = response.content or ""
+                if not content.strip():
+                    # Bonsai sometimes returns empty content when tool
+                    # schemas are attached — one retry without tools, with
+                    # thinking off (validated: answer in ~0.3s instead of
+                    # a silent 25s chain-of-thought stall).
+                    retry = self.router.chat(
+                        [messages[0], {"role": "user", "content": user_text}], [],
+                        think=False)
+                    content = retry.content or ""
+                    if self.on_sentence and content.strip():
+                        from .voice import chunk_sentences
+
+                        for sent in chunk_sentences(content):
+                            self.on_sentence(sent)
+                        stream_buffer = ""
+                if self.on_sentence and stream_buffer.strip():
+                    self.on_sentence(stream_buffer.strip())
+                    stream_buffer = ""
+                if not content.strip():
+                    return "I heard you, but I could not form an answer. Please ask again."
+                return content
+            self._state("WORKING")
+            messages.append({
+                "role": "assistant", "content": response.content or None,
+                "tool_calls": response.tool_calls,
+            })
+            for call in response.tool_calls:
+                if epoch != self._epoch or self.cancel_event.is_set():
+                    return ""
+                fn = call.get("function", {})
+                name = fn.get("name", "")
+                args = fn.get("arguments", {}) or {}
+                key = (name, str(sorted(args.items())))
+                if key in called:
+                    result_text = f"failed: '{name}' already called with same arguments in this turn."
+                else:
+                    called.add(key)
+                    result_text = self._run_tool(name, args, session, epoch, announce=True)
+                messages.append({
+                    "role": "tool", "tool_call_id": call.get("id", ""),
+                    "content": result_text,
+                })
+            self._state("THINKING")
+        # Steps exhausted: answer plainly from the conversation instead
+        # of erroring out (the tool loop was guessing on vague input).
+        try:
+            final = self.router.chat(messages, [], user_text=user_text, think=False)
+            content = (final.content or "").strip()
+        except Exception:  # noqa: BLE001
+            content = ""
+        if content:
+            if self.on_sentence:
+                from .voice import chunk_sentences
+
+                for sent in chunk_sentences(content):
+                    self.on_sentence(sent)
+            return content
+        return "I tried a few things but got stuck. Could you tell me exactly what you'd like?"
+
+    def _run_tool(self, name: str, args: dict, session: str, epoch: int, announce: bool = False) -> str:
+        self._log(f"02: calling tool > {name}({args})")
+        self.on_event("tool", name)
+        result = self.registry.execute_result(name, args, session=session)
+        self._log(f"[{name}] {result}")
+        if epoch != self._epoch:
+            return ""
+        return str(result)
