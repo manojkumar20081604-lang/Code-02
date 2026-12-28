@@ -849,6 +849,65 @@ def builtin_tools(memory, journal_dir: Path | None = None) -> list[Tool]:
                 return _daemon_failed(exc)
         return "Semantic memory unavailable right now (Qdrant/Ollama down); SQLite memory still works."
 
+    def add_routine(kind: str, prompt: str, run_at: str = "") -> str:
+        """Phase 5: schedule a routine (once/daily/weekly/interval)."""
+        from .scheduler import compute_next, defer_out_of_quiet, parse_interval_seconds
+
+        kind = (kind or "").strip().lower()
+        prompt = (prompt or "").strip()
+        run_at = (run_at or "").strip()
+        if not prompt:
+            return "FAILED: routine prompt is empty."
+        if kind not in ("once", "daily", "weekly", "interval"):
+            return f"FAILED: unknown routine kind '{kind}' (want once|daily|weekly|interval)."
+        name = re.sub(r"[^a-z0-9]+", "-", f"{kind}-{prompt.lower()}")[:48].strip("-") or "routine"
+        try:
+            interval_secs = parse_interval_seconds(f"every {run_at}") if kind == "interval" and run_at else None
+            nxt = compute_next(kind, run_at or None, interval_seconds=interval_secs)
+        except Exception as exc:
+            return f"FAILED: could not schedule ({exc}). Try e.g. daily at 07:00."
+        if nxt is None:
+            return "FAILED: that time is in the past; give a future time."
+        nxt = defer_out_of_quiet(nxt)
+        memory.add_routine(name, kind, prompt, run_at=run_at or None, next_run=nxt, enabled=True)
+        when = time.strftime("%a %d %b %H:%M", time.localtime(nxt))
+        return f"done: Routine '{name}' set ({kind}: {prompt}). Next run {when}."
+
+    def list_routines() -> str:
+        rows = memory.list_routines()
+        if not rows:
+            return "No routines set yet. Say e.g. 'every day at 7 remind me to exercise'."
+        lines = []
+        for r in rows:
+            nxt = r.get("next_run")
+            when = time.strftime("%a %d %b %H:%M", time.localtime(nxt)) if nxt else "—"
+            state = "on" if r.get("enabled") else "off"
+            lines.append(f"- {r['name']} [{state}] {r['kind']}: {r['prompt']} (next {when})")
+        return "\n".join(lines)
+
+    def cancel_routine(name: str) -> str:
+        if memory.delete_routine(name):
+            return f"done: Routine '{name.strip().lower()}' cancelled."
+        return f"No routine named '{name}' found. Say 'list routines' to see them."
+
+    def morning_briefing() -> str:
+        """Phase 5: spoken morning digest (time, notes, headlines)."""
+        from .scheduler import build_morning_digest
+
+        def _headlines() -> list[str]:
+            try:
+                raw = _web_search("latest technology news today")
+                titles = []
+                for line in str(raw).splitlines():
+                    line = line.strip("- •\t")
+                    if line and "http" not in line.lower():
+                        titles.append(line[:120])
+                return titles[:3]
+            except Exception:
+                return []
+
+        return build_morning_digest(memory, newsfetch=_headlines)
+
     def list_workspace_files() -> str:
         try:
             return get_default_client().call("fs_ops", "list_dir", {})["text"]
@@ -966,6 +1025,25 @@ def builtin_tools(memory, journal_dir: Path | None = None) -> list[Tool]:
                              "category": {"type": "string", "description": "preference|knowledge|pattern|correction|life|error_recovery"}},
               "required": ["content"]},
              Permission.SAFE, memory_store, short_description="store in long-term memory"),
+        Tool("add_routine", "Schedule a routine: kind once|daily|weekly|interval, prompt = what to do/say, run_at = '07:00' / 'mon 07:00' / 'every 30 minutes' / 'in 10 minutes'.",
+             {"type": "object",
+              "properties": {"kind": {"type": "string"},
+                             "prompt": {"type": "string"},
+                             "run_at": {"type": "string"}},
+              "required": ["kind", "prompt"]},
+             Permission.SAFE, add_routine, short_description="schedule a routine"),
+        Tool("list_routines", "List all scheduled routines with next run times.",
+             {"type": "object", "properties": {}}, Permission.SAFE, list_routines,
+             short_description="list routines"),
+        Tool("cancel_routine", "Cancel/delete a routine by name. Asks for confirmation.",
+             {"type": "object",
+              "properties": {"name": {"type": "string"}}, "required": ["name"]},
+             Permission.CONFIRM, cancel_routine,
+             confirmation=lambda a: f"Cancel routine '{a.get('name')}'?",
+             short_description="cancel a routine"),
+        Tool("morning_briefing", "Spoken morning briefing: time, saved notes, latest headlines. Use for 'brief me', 'good morning', 'morning briefing'.",
+             {"type": "object", "properties": {}}, Permission.SAFE, morning_briefing,
+             short_description="morning briefing"),
         Tool("forget_fact", "Delete a stored fact by key. Asks for confirmation.",
              {"type": "object",
               "properties": {"key": {"type": "string"}}, "required": ["key"]},

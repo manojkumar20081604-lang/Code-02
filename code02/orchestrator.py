@@ -253,13 +253,39 @@ class Orchestrator:
 
     def _semantic_context(self, session: str, query: str) -> str:
         """Top semantic hits for this question, as a system-prompt block.
-        Empty string when memory is disabled/down or no hits."""
-        try:
-            from .ipc import DaemonError, get_default_client
+        Empty string when memory is disabled/down or no hits.
 
-            result = get_default_client().call("memory_engine", "search", {
-                "query": query, "session_id": session, "limit": 4,
-            })
+        Skipped entirely for greetings/short social turns (no recall
+        value, pure latency) and strictly time-boxed: semantic recall
+        must never stall answering (live 39s turn 2026-12-28)."""
+        low = (query or "").strip().lower()
+        words = low.split()
+        # Social/greeting turns have zero recall value — skip regardless
+        # of length ("Hi there, can you hear me?" is 6 words and was
+        # stalling 16s on embeddings, measured live).
+        _social = (
+            "hi there", "hello", "hey there", "can you hear", "how are you",
+            "good morning", "good evening", "good afternoon", "thank you",
+            "thanks", "bye", "goodbye",
+        )
+        if any(p in low for p in _social):
+            return ""
+        if len(words) < 4:
+            return ""
+        try:
+            import concurrent.futures
+
+            from .ipc import get_default_client
+
+            def _search():
+                return get_default_client().call("memory_engine", "search", {
+                    "query": query, "session_id": session, "limit": 4,
+                })
+
+            # Hard time-box: recall is an enhancement, never a gate.
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
+                future = ex.submit(_search)
+                result = future.result(timeout=3.0)
             hits = result.get("hits") or []
         except Exception:
             return ""
@@ -352,6 +378,21 @@ class Orchestrator:
             return "Anytime, boss."
         if clean_low in ("bye", "goodbye", "bye 02", "goodbye 02"):
             return "Goodbye, boss. Standing by."
+        # Phase 5: morning briefing on demand ("brief me", "good morning")
+        if re.search(r"\b(brief me|morning briefing|good morning|daily briefing)\b", low):
+            return self._run_tool("morning_briefing", {}, session, epoch)
+        # Phase 5: routine scheduling by voice ("every day at 7 ...",
+        # "in 10 minutes remind me ...", "every monday at 9 ...")
+        from .scheduler import parse_routine_command
+
+        routine = parse_routine_command(low)
+        if routine is not None:
+            result = self._run_tool("add_routine", routine, session, epoch)
+            clean = re.sub(r"^(done|unverified|failed|ask|started):\s*", "", result).strip()
+            return clean[0].upper() + clean[1:] if clean else result
+        if re.search(r"\b(list|show|what are my)\s+routines?\b", low) or low.strip() in (
+                "list routines", "my routines"):
+            return self._run_tool("list_routines", {}, session, epoch)
         # Last-conversation recall: deterministic from stored turns.
         # STRICT pattern (must name conversation/chat/talk + recall verb)
         # — loose 'last time we' matched follow-ups like "Other than

@@ -1322,10 +1322,46 @@ class HudWindow(QMainWindow):
             self._append_log(f"[upload] {source.name} -> workspace/{source.name}")
         event.acceptProposedAction()
 
+    # -- Phase 5 routines ---------------------------------------------------
+    def _start_scheduler(self) -> None:
+        """Fire due routines through the orchestrator; speak replies.
+
+        Runs in its own thread; the orchestrator serializes turns, so a
+        routine firing mid-conversation queues behind the current turn
+        (epoch supersede handles conflicts honestly)."""
+        try:
+            from .scheduler import RoutineScheduler
+
+            def _fire(routine: dict) -> str:
+                prompt = (routine.get("prompt") or "").strip()
+                if not prompt:
+                    return ""
+                self.voice_log.emit(f"[routine] {routine.get('name')}: {prompt}")
+                reply = self.agent.run(prompt, session="routines")
+                text = (reply or "").strip()
+                if text:
+                    from .voice import chunk_sentences
+
+                    for chunk in chunk_sentences(text):
+                        self._enqueue_speech(chunk)
+                return text
+
+            self._scheduler = RoutineScheduler(self.agent.memory, _fire)
+            self._scheduler.start()
+            self._append_log("[scheduler] routines online")
+        except Exception as exc:  # noqa: BLE001 - scheduler is best-effort
+            self._append_log(f"[scheduler] skipped ({exc})")
+
     def closeEvent(self, event) -> None:  # noqa: N802
         self._closed.set()
         self._always_stop.set()
         self._ptt_stop.set()
+        sched = getattr(self, "_scheduler", None)
+        if sched is not None:
+            try:
+                sched.stop()
+            except Exception:
+                pass
         app = QApplication.instance()
         if app is not None:
             app.removeEventFilter(self)
@@ -1344,4 +1380,5 @@ def run_hud(agent) -> None:
     app = QApplication(sys.argv[:1])
     window = HudWindow(agent)
     window.show()
+    window._start_scheduler()
     app.exec()

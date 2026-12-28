@@ -52,6 +52,13 @@ class Memory:
                 CREATE TABLE IF NOT EXISTS actions (
                     id INTEGER PRIMARY KEY, session TEXT, tool TEXT,
                     arguments TEXT, result TEXT, status TEXT, ts REAL);
+                CREATE TABLE IF NOT EXISTS routines (
+                    id INTEGER PRIMARY KEY, name TEXT UNIQUE, kind TEXT,
+                    prompt TEXT, run_at TEXT, next_run REAL, enabled INTEGER,
+                    last_run REAL, created REAL);
+                CREATE TABLE IF NOT EXISTS routine_runs (
+                    id INTEGER PRIMARY KEY, routine_id INTEGER, ts REAL,
+                    status TEXT, detail TEXT);
                 """
             )
 
@@ -203,3 +210,64 @@ class Memory:
     def clear_session(self, session: str) -> None:
         with self._lock, self._db() as conn:
             conn.execute("DELETE FROM messages WHERE session=?", (session,))
+
+    # -- routines (Phase 5 scheduler store) ---------------------------------
+    def add_routine(self, name: str, kind: str, prompt: str,
+                    run_at: str | None = None, next_run: float | None = None,
+                    enabled: bool = True) -> int:
+        with self._lock, self._db() as conn:
+            cur = conn.execute(
+                "INSERT OR REPLACE INTO routines(name, kind, prompt, run_at, next_run, enabled, created) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (name.strip().lower(), kind.strip().lower(), prompt.strip(),
+                 run_at, next_run, 1 if enabled else 0, time.time()),
+            )
+            return int(cur.lastrowid)
+
+    def list_routines(self, enabled_only: bool = False) -> list[dict]:
+        sql = "SELECT * FROM routines"
+        if enabled_only:
+            sql += " WHERE enabled=1"
+        sql += " ORDER BY COALESCE(next_run, 9e18)"
+        with self._db() as conn:
+            rows = conn.execute(sql).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_routine(self, name: str) -> dict | None:
+        with self._db() as conn:
+            row = conn.execute(
+                "SELECT * FROM routines WHERE name=?", (name.strip().lower(),)).fetchone()
+        return dict(row) if row else None
+
+    def set_routine_next(self, routine_id: int, next_run: float | None,
+                         last_run: float | None = None, enabled: bool | None = None) -> None:
+        sets = ["next_run=?"]
+        args: list = [next_run]
+        if last_run is not None:
+            sets.append("last_run=?")
+            args.append(last_run)
+        if enabled is not None:
+            sets.append("enabled=?")
+            args.append(1 if enabled else 0)
+        args.append(routine_id)
+        with self._lock, self._db() as conn:
+            conn.execute(f"UPDATE routines SET {', '.join(sets)} WHERE id=?", args)
+
+    def delete_routine(self, name: str) -> bool:
+        with self._lock, self._db() as conn:
+            cur = conn.execute("DELETE FROM routines WHERE name=?", (name.strip().lower(),))
+            return cur.rowcount > 0
+
+    def due_routines(self, now_ts: float) -> list[dict]:
+        with self._db() as conn:
+            rows = conn.execute(
+                "SELECT * FROM routines WHERE enabled=1 AND next_run IS NOT NULL "
+                "AND next_run <= ? ORDER BY next_run", (now_ts,)).fetchall()
+        return [dict(r) for r in rows]
+
+    def log_routine_run(self, routine_id: int, status: str, detail: str = "") -> None:
+        with self._lock, self._db() as conn:
+            conn.execute(
+                "INSERT INTO routine_runs(routine_id, ts, status, detail) VALUES (?,?,?,?)",
+                (routine_id, time.time(), status, detail[:1000]),
+            )

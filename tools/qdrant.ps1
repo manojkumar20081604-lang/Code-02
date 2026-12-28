@@ -57,7 +57,7 @@ switch ($Action) {
             exit 0
         }
         if (-not (Test-Path $exe)) {
-            throw "qdrant.exe not found at $exe — download https://github.com/qdrant/qdrant/releases (qdrant-x86_64-pc-windows-msvc.zip) into tools\qdrant\"
+            throw "qdrant.exe not found at $exe - download the Windows zip from github.com/qdrant/qdrant releases into tools/qdrant/"
         }
         New-Item -ItemType Directory -Force -Path $storage, $snapshots, $logDir | Out-Null
         $env:QDRANT__STORAGE__STORAGE_PATH = $storage
@@ -75,6 +75,6 @@ switch ($Action) {
         if (-not $ok) {
             throw "Qdrant failed to become healthy; see $logDir\qdrant.err.log"
         }
-        Write-Output "Qdrant started (pid $($proc.Id)) at $base — storage: $storage"
+        Write-Output "Qdrant started (pid $($proc.Id)) at $base - storage: $storage"
     }
 }

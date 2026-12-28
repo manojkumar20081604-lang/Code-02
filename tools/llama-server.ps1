@@ -53,7 +53,7 @@ switch ($Action) {
         $serverArgs = @(
             '-m', "`"$model`"", '--alias', $alias,
             '--host', '127.0.0.1', '--port', "$Port",
-            '-ngl', '99', '-c', "$Ctx", '--jinja'
+            '-ngl', '99', '-c', "$Ctx", '--jinja', '--context-shift'
         )
         $proc = Start-Process -FilePath $exe -ArgumentList $serverArgs `
             -RedirectStandardOutput (Join-Path $logDir 'llama-server.out.log') `

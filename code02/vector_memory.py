@@ -84,21 +84,32 @@ class VectorMemoryUnavailable(RuntimeError):
 
 
 class EmbeddingClient:
-    """nomic-embed-text via Ollama /api/embeddings (with a tiny cache)."""
+    """nomic-embed-text via Ollama /api/embeddings (with a tiny cache).
 
-    def __init__(self, host: str, model: str = EMBED_MODEL, timeout: float = 30.0) -> None:
+    Latency guards (live hang 2026-12-28: every turn waited 30s+ for a
+    timed-out embed while the CPU was saturated):
+    - short read timeout (6s) — semantic recall must never stall a turn
+    - circuit breaker: after 2 consecutive failures, fail fast for 60s
+      (SQLite/keyword memory takes over) instead of timing out per turn
+    """
+
+    def __init__(self, host: str, model: str = EMBED_MODEL, timeout: float = 6.0) -> None:
         self.host = host.rstrip("/")
         self.model = model
         self.timeout = timeout
         self._cache: dict[str, list[float]] = {}
         self._lock = threading.Lock()
+        self._fail_count = 0
+        self._circuit_open_until = 0.0
 
     def embed(self, text: str) -> list[float]:
         key = hashlib.sha256(text.encode("utf-8")).hexdigest()
         with self._lock:
             hit = self._cache.get(key)
-        if hit is not None:
-            return hit
+            if hit is not None:
+                return hit
+            if time.monotonic() < self._circuit_open_until:
+                raise VectorMemoryUnavailable("embeddings circuit open (recent failures; failing fast)")
         try:
             resp = httpx.post(
                 f"{self.host}/api/embeddings",
@@ -108,10 +119,16 @@ class EmbeddingClient:
             resp.raise_for_status()
             vec = (resp.json() or {}).get("embedding") or []
         except httpx.HTTPError as exc:
+            with self._lock:
+                self._fail_count += 1
+                if self._fail_count >= 2:
+                    self._circuit_open_until = time.monotonic() + 60.0
             raise VectorMemoryUnavailable(f"embeddings unreachable: {exc}") from exc
         if len(vec) != DENSE_DIM:
             raise VectorMemoryUnavailable(f"unexpected embedding dim {len(vec)} (want {DENSE_DIM})")
         with self._lock:
+            self._fail_count = 0
+            self._circuit_open_until = 0.0
             if len(self._cache) > 512:
                 self._cache.clear()
             self._cache[key] = vec
@@ -294,9 +311,13 @@ class VectorMemory:
     def __init__(self, settings) -> None:
         self.settings = settings
         self.qdrant = QdrantClient(getattr(settings, "qdrant_url", "http://127.0.0.1:6333"))
-        self.embedder = EmbeddingClient(settings.ollama_host)
+        # Embed model from settings (CODE02_EMBED_MODEL, default nomic-embed-text).
+        self.embedder = EmbeddingClient(
+            settings.ollama_host,
+            model=getattr(settings, "embed_model", EMBED_MODEL))
         self.cache = SemanticCache()
         self._ready = False
+        self._collections_ensured = False
         self._ready_lock = threading.Lock()
         self._consolidate_thread: threading.Thread | None = None
         self._stop = threading.Event()
@@ -309,10 +330,14 @@ class VectorMemory:
             ok, _ver = self.qdrant.health()
             if not ok:
                 return False
-            try:
-                self.qdrant.ensure_collections()
-            except Exception:
-                return False
+            # Collections/indexes are created ONCE per process — re-PUTting
+            # 12 indexes on every turn cost ~6s (measured live).
+            if not self._collections_ensured:
+                try:
+                    self.qdrant.ensure_collections()
+                except Exception:
+                    return False
+                self._collections_ensured = True
             self._ready = True
             return True
 

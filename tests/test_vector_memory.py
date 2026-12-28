@@ -183,6 +183,45 @@ def test_backfill_from_sqlite(fake_vm, tmp_path):
     assert hits
 
 
+def test_embedding_circuit_breaker_fails_fast(monkeypatch):
+    """After 2 embed failures the circuit opens: subsequent embeds raise
+    immediately instead of timing out 30s per turn (live 39s hang)."""
+    import time as _time
+
+    import httpx
+
+    def fake_post(url, json=None, timeout=None):
+        raise httpx.ConnectError("refused", request=None)
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    client = EmbeddingClient("http://127.0.0.1:11434")
+    for txt in ("one", "two"):
+        with pytest.raises(VectorMemoryUnavailable):
+            client.embed(txt)
+    t0 = _time.monotonic()
+    with pytest.raises(VectorMemoryUnavailable):
+        client.embed("three")
+    assert _time.monotonic() - t0 < 1.0  # fail-fast, no network wait
+
+
+def test_semantic_context_skips_greetings(memory):
+    """Greetings must not pay the embedding round-trip (pure latency)."""
+    from code02.blueprint import Blueprint
+    from code02.orchestrator import Orchestrator
+    from code02.providers import ProviderRouter
+    from code02.tools import builtin_tools
+    from code02.tools_registry import ToolRegistry
+    from conftest import mock_settings
+
+    registry = ToolRegistry(tools=builtin_tools(memory), confirmer=lambda p: True,
+                            log_action=memory.log_action)
+    agent = Orchestrator(memory, registry,
+                         ProviderRouter.from_settings(mock_settings()),
+                         Blueprint.default(mock_settings()))
+    assert agent._semantic_context("hud", "Hi there, can you hear me?") == ""
+    assert agent._semantic_context("hud", "hello") == ""
+
+
 def test_embedding_client_rejects_wrong_dim(monkeypatch):
     import httpx
 
