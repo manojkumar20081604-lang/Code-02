@@ -45,7 +45,10 @@ function Test-DaemonPing($Port) {
         $stream = $client.GetStream()
         $writer = New-Object System.IO.StreamWriter($stream)
         $reader = New-Object System.IO.StreamReader($stream)
-        $frame = '{"id":"wd-ping","target_daemon":"x","action":"ping","timestamp":0,"payload":{},"auth":""}'
+        # NOTE: caller sets $script:PingDaemon per-daemon (frame must
+        # target the daemon being probed or Rust rejects unknown_daemon).
+        $target = if ($script:PingDaemon) { $script:PingDaemon } else { 'fs_ops' }
+        $frame = "{`"id`":`"wd-ping`",`"target_daemon`":`"$target`",`"action`":`"ping`",`"timestamp`":0,`"payload`":{},`"auth`":`"`"}"
         $writer.WriteLine($frame); $writer.Flush()
         $task = $reader.ReadLineAsync()
         if (-not $task.Wait(3000)) { $client.Close(); return $false }
@@ -58,6 +61,7 @@ function Test-DaemonPing($Port) {
 switch ($Action) {
     'status' {
         foreach ($d in $daemons) {
+            $script:PingDaemon = $d.Name
             $up = Test-Port $d.Port
             $ping = if ($up) { Test-DaemonPing $d.Port } else { $false }
             Write-Output "$($d.Name) :$($d.Port) $(if ($ping) { 'OK (ping)' } elseif ($up) { 'listening (no ping reply)' } else { 'DOWN' })"
@@ -98,6 +102,7 @@ switch ($Action) {
         }
         Start-Sleep -Seconds 2
         foreach ($d in $daemons) {
+            $script:PingDaemon = $d.Name
             $ping = Test-DaemonPing $d.Port
             Write-Output "$($d.Name): $(if ($ping) { 'OK' } else { 'NOT responding yet - see data/logs/daemons' })"
         }
@@ -108,6 +113,7 @@ switch ($Action) {
             while ($true) {
                 if ($deadline -and (Get-Date) -gt $deadline) { break }
                 foreach ($d in $daemons) {
+                    $script:PingDaemon = $d.Name
                     if (-not (Test-DaemonPing $d.Port)) {
                         $n = 1
                         if ($backoff.ContainsKey($d.Name)) { $n = $backoff[$d.Name] + 1 }
