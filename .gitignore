@@ -23,5 +23,8 @@ node_modules/
 Thumbs.db
 # Downloaded binaries (never commit cache/archives)
 tools/mpv/
+tools/mingw/
 *.7z
 *.zip
+# Rust build artifacts
+daemons/target/

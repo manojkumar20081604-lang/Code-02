@@ -1,0 +1,13 @@
+[package]
+name = "zt-memory-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zt-common = { path = "../zt-common" }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+reqwest = { workspace = true }
