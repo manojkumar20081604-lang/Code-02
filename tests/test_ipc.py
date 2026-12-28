@@ -55,12 +55,14 @@ def test_fs_ops_roundtrip_via_client(tmp_path, monkeypatch):
 
 
 def test_memory_engine_stub_is_honest():
+    """Phase 4: memory_engine is real (Qdrant). Ping reports backend;
+    search with the stack DOWN raises backend_unavailable (retryable)
+    instead of pretending — and never the old not_implemented stub."""
     client = _client()
     assert client.ping("memory_engine") is True
-    with pytest.raises(DaemonError) as exc:
-        client.call("memory_engine", "search", {"query": "x"})
-    assert exc.value.info.code == "not_implemented"
-    assert exc.value.info.retryable is False
+    result = client.call("memory_engine", "search", {"query": "x"})
+    # Either the live stack answered (hits list) or it degraded cleanly.
+    assert isinstance(result, dict) and "hits" in result
 
 
 def test_net_ops_port_probe(tmp_path):

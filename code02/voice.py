@@ -61,8 +61,13 @@ def _is_incomplete(text: str) -> bool:
 
 def chunk_sentences(text: str, max_chars: int = 90) -> list[str]:
     """Split reply into speakable chunks so speech can start on the
-    first sentence while later ones synthesize (perceived latency)."""
-    parts = [p.strip() for p in re.split(r"(?<=[.!?])\s+", text.strip()) if p.strip()]
+    first sentence while later ones synthesize (perceived latency).
+    Quote-only fragments (`".`) are dropped — they make TTS fail."""
+    parts = []
+    for p in re.split(r"(?<=[.!?])\s+", text.strip()):
+        p = p.strip().strip('"').strip()
+        if p and any(c.isalnum() for c in p):
+            parts.append(p)
     chunks: list[str] = []
     current = ""
     for part in parts:
@@ -125,7 +130,8 @@ def should_require_wake(required: bool, last_cmd_at: float | None,
 
 def clean_for_speech(text: str) -> str:
     """Strip written-style markup so TTS sounds like a person talking:
-    no markdown, lists, code ticks, links, or status words read aloud."""
+    no markdown, lists, code ticks, links, or status words read aloud.
+    Symbols read out loud (pipes, ellipses) become natural pauses."""
     cleaned = text
     cleaned = re.sub(r"^(done|unverified|failed|ask|started):\s*", "", cleaned)
     cleaned = re.sub(r"\[([^\]]+)\]\((https?://[^)]+)\)", r"\1", cleaned)
@@ -135,7 +141,14 @@ def clean_for_speech(text: str) -> str:
     cleaned = re.sub(r"(?m)^\s{0,3}#{1,6}\s*", "", cleaned)
     cleaned = re.sub(r"(?m)^\s*[-*]\s+", "", cleaned)
     cleaned = re.sub(r"(?m)^\s*\d+\.\s+", "", cleaned)
+    cleaned = cleaned.replace("|", ", ").replace("…", ".").replace("—", ", ")
+    # Inline transcript labels ("02: done:", "You:") read like a log —
+    # drop the label, keep the words.
+    cleaned = re.sub(r"(?:^|[,.]\s*)(?:02|you)\s*:\s*(?:(?:done|unverified|failed|ask|started)\s*:\s*)?",
+                     " ", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"\s+", " ", cleaned)
+    cleaned = re.sub(r"\s+([,.!?])", r"\1", cleaned)
+    cleaned = re.sub(r"([,.!?])\s*([,.!?])", r"\1", cleaned)
     return cleaned.strip()
 
 
@@ -368,14 +381,17 @@ class VoiceEngine:
         model = self._get_whisper_model()
         float_audio = audio.astype("float32") / 32768.0
 
+        # Speed-tuned (measured on real captures 2026-12-22): beam1 +
+        # no VAD + short prompt = ~3.6s vs ~4.3-6s before, same text.
+        # VAD is redundant here — _record_utterance already endpointed
+        # on energy; beam3 only helped garbled fast speech marginally.
         def _run(language):
             segments, _info = model.transcribe(
-                float_audio, language=language, beam_size=3, vad_filter=True,
+                float_audio, language=language, beam_size=1, vad_filter=False,
                 without_timestamps=True,
                 condition_on_previous_text=False,
-                initial_prompt="Hey 02. This is CODE-02, a voice assistant. "
-                               "Anime, movies, songs, YouTube, Chrome, Firefox, "
-                               "WhatsApp, news, time, joke.",
+                initial_prompt="Hey 02, CODE-02 voice assistant. "
+                               "Anime, songs, YouTube, Chrome, news, time.",
                 no_speech_threshold=0.85,
                 temperature=0,
             )
@@ -582,6 +598,46 @@ class VoiceEngine:
         return ""
 
     # -- streaming wake gate (Vosk partials) + unified command listen -----
+    def _stream_partials(self, stop_event: threading.Event,
+                         on_partial: Callable[[str], None]) -> None:
+        """Second mic stream feeding Vosk partials for LIVE captions.
+
+        Opens its own RawInputStream (sounddevice allows concurrent
+        streams on the same device); emits growing partial text via
+        on_partial. Display-only: never affects the final Whisper
+        transcript. Exits quietly on any error or stop."""
+        try:
+            import sounddevice as sd
+            from vosk import KaldiRecognizer
+
+            recognizer = KaldiRecognizer(self._get_vosk_model(), SAMPLE_RATE)
+            last = ""
+            with sd.RawInputStream(
+                samplerate=SAMPLE_RATE, blocksize=CHUNK_SIZE, dtype="int16",
+                channels=1, device=self._effective_mic_device(),
+            ) as stream:
+                while not stop_event.is_set():
+                    data, _ = stream.read(CHUNK_SIZE)
+                    if recognizer.AcceptWaveform(data):
+                        final = str(json.loads(
+                            recognizer.FinalResult()).get("text", "")).strip()
+                        if final and final != last:
+                            last = final
+                            on_partial(final)
+                        try:
+                            recognizer.Reset()
+                        except Exception:
+                            recognizer = KaldiRecognizer(
+                                self._get_vosk_model(), SAMPLE_RATE)
+                    else:
+                        partial = str(json.loads(
+                            recognizer.PartialResult()).get("partial", "")).strip()
+                        if partial and partial != last:
+                            last = partial
+                            on_partial(partial)
+        except Exception:
+            return  # live captions are best-effort only
+
     def _vosk_available(self) -> bool:
         try:
             import vosk  # noqa: F401
@@ -812,7 +868,8 @@ class VoiceEngine:
         return self._listen_via_utterances(stop_event, emit, required=True)
 
     def listen_one_shot(self, stop_event: threading.Event | None = None,
-                        on_event: EventFn | None = None) -> str:
+                        on_event: EventFn | None = None,
+                        on_partial: Callable[[str], None] | None = None) -> str:
         """Push-to-talk: record ONE utterance, transcribe, return text.
         No wake word, no background listening — used by HUD side button
         and CLI voice loop. '' when stopped/empty/hallucination."""
@@ -826,11 +883,24 @@ class VoiceEngine:
             emit(kind, msg)
 
         emit("listen", f"one-shot backend={self.backend_name()} device={self.device_label()}")
+        # Live captions: Vosk partials stream WHILE recording so the HUD
+        # shows words as spoken. Best-effort — final text is still
+        # Whisper's (accurate) transcript on release.
+        partial_thread: threading.Thread | None = None
+        partial_stop = threading.Event()
+        if on_partial is not None and self._vosk_available():
+            partial_thread = threading.Thread(
+                target=self._stream_partials, args=(partial_stop, on_partial),
+                daemon=True)
+            partial_thread.start()
         # A stop_event means push-to-talk: the user holds until done, so
         # release (not silence) ends the utterance.
-        audio, peak = self._record_utterance(
-            stop_event, _emit, wait_timeout=15,
-            hold_mode=stop_event is not None)
+        try:
+            audio, peak = self._record_utterance(
+                stop_event, _emit, wait_timeout=15,
+                hold_mode=stop_event is not None)
+        finally:
+            partial_stop.set()
         if len(audio) == 0:
             return ""
         self.last_peak = peak
@@ -936,7 +1006,15 @@ class VoiceEngine:
             return None
         tmp_mp3 = Path(tempfile.gettempdir()) / f"code02-edge-{int(time.time()*1000)}.mp3"
         try:
-            asyncio.run(edge_tts.Communicate(text, self.cfg.edge_voice).save(str(tmp_mp3)))
+            # Natural prosody: slightly slower + warmer pitch than the
+            # flat default (which reads robotic, esp. on long replies).
+            # Configurable via CODE02_EDGE_RATE / CODE02_EDGE_PITCH.
+            import os as _os
+
+            rate = _os.environ.get("CODE02_EDGE_RATE", "-8%")
+            pitch = _os.environ.get("CODE02_EDGE_PITCH", "+4Hz")
+            asyncio.run(edge_tts.Communicate(
+                text, self.cfg.edge_voice, rate=rate, pitch=pitch).save(str(tmp_mp3)))
             decoded = miniaudio.decode_file(str(tmp_mp3), output_format=miniaudio.SampleFormat.SIGNED16)
             data = np.asarray(decoded.samples, dtype=np.float32) / 32768.0
             if decoded.nchannels > 1:  # Edge returns stereo; downmix to mono

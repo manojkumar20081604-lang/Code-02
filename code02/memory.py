@@ -77,6 +77,48 @@ class Memory:
             ).fetchall()
         return [{"role": r["role"], "content": r["content"]} for r in reversed(rows)]
 
+    # Sessions that are diagnostics/tests, never real conversations.
+    _NON_CONVERSATION_SESSIONS = ("smoke-llama", "llama-smoke", "hud-diag", "diag", "test", "arena")
+
+    def previous_conversation(self, current_session: str, limit: int = 12) -> list[dict]:
+        """Most recent real turns from BEFORE the current launch.
+
+        Sessions like 'hud' persist across restarts, so 'before this
+        session' is meaningless. Instead: find this session's latest
+        long idle gap (>10 min between consecutive messages = she was
+        closed); turns before the gap are the previous conversation,
+        turns after it are this launch. No gap -> the last `limit`
+        real turns overall (excluding diag/test sessions)."""
+        with self._db() as conn:
+            sess_rows = conn.execute(
+                "SELECT id, ts FROM messages WHERE session=? ORDER BY id",
+                (current_session,),
+            ).fetchall()
+            cutoff_id = None
+            gap_start = None
+            for a, b in zip(sess_rows, sess_rows[1:]):
+                if (b["ts"] or 0) - (a["ts"] or 0) > 600:
+                    gap_start, cutoff_id = a["ts"], b["id"]  # latest gap wins
+            if cutoff_id is not None:
+                rows = conn.execute(
+                    "SELECT role, content, ts, session FROM messages WHERE id < ? "
+                    "ORDER BY id DESC LIMIT 200",
+                    (cutoff_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT role, content, ts, session FROM messages ORDER BY id DESC LIMIT 200"
+                ).fetchall()
+        out = []
+        for r in rows:  # newest first; keep real conversations only
+            sess = (r["session"] or "").lower()
+            if sess in self._NON_CONVERSATION_SESSIONS or sess.startswith(("smoke", "diag", "test")):
+                continue
+            out.append({"role": r["role"], "content": r["content"], "ts": r["ts"]})
+            if len(out) >= limit:
+                break
+        return list(reversed(out))
+
     def search_snippets(self, query: str, limit: int = 5) -> list[dict]:
         """L0 tier: metadata + short snippets, never full text."""
         words = [w for w in query.lower().split() if len(w) > 2][:6]

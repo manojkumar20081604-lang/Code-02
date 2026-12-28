@@ -819,6 +819,36 @@ def builtin_tools(memory, journal_dir: Path | None = None) -> list[Tool]:
         facts = memory.list_facts()
         return "\n".join(f"- {k}: {v}" for k, v in facts.items()) or "No facts stored yet."
 
+    def semantic_search(query: str, limit: int = 5) -> str:
+        """Phase 4: recall by MEANING via Qdrant (hybrid dense+sparse).
+        Falls back to SQLite keyword snippets when Qdrant is down."""
+        try:
+            result = get_default_client().call(
+                "memory_engine", "search", {"query": query, "limit": int(limit)})
+            hits = result.get("hits") or []
+            if hits:
+                return "\n".join(
+                    f"- ({h.get('payload', {}).get('category', 'memory')}) {h.get('snippet', h.get('content', ''))}"
+                    for h in hits)
+        except DaemonError as exc:
+            if exc.info.code != "transport_error":
+                return _daemon_failed(exc)
+        # Graceful degradation: SQLite keyword recall.
+        return recall_memory(query)
+
+    def memory_store(content: str, category: str = "knowledge") -> str:
+        """Phase 4: store one semantic memory point (best effort)."""
+        try:
+            result = get_default_client().call(
+                "memory_engine", "store",
+                {"content": content, "category": category})
+            if result.get("stored"):
+                return f"Stored in long-term memory: {content[:80]}"
+        except DaemonError as exc:
+            if exc.info.code != "transport_error":
+                return _daemon_failed(exc)
+        return "Semantic memory unavailable right now (Qdrant/Ollama down); SQLite memory still works."
+
     def list_workspace_files() -> str:
         try:
             return get_default_client().call("fs_ops", "list_dir", {})["text"]
@@ -924,6 +954,18 @@ def builtin_tools(memory, journal_dir: Path | None = None) -> list[Tool]:
               "properties": {"query": {"type": "string", "description": "words to search memory for"}},
               "required": ["query"]},
              Permission.SAFE, recall_memory, short_description="search memory"),
+        Tool("semantic_search", "Search long-term memory by MEANING (vector search over past conversations/facts). Use for 'what did we discuss...', 'do you remember...'.",
+             {"type": "object",
+              "properties": {"query": {"type": "string", "description": "what to recall, in your own words"},
+                             "limit": {"type": "integer", "description": "max hits (default 5)"}},
+              "required": ["query"]},
+             Permission.SAFE, semantic_search, short_description="search memory by meaning"),
+        Tool("memory_store", "Store something in long-term semantic memory so it can be recalled by meaning later.",
+             {"type": "object",
+              "properties": {"content": {"type": "string"},
+                             "category": {"type": "string", "description": "preference|knowledge|pattern|correction|life|error_recovery"}},
+              "required": ["content"]},
+             Permission.SAFE, memory_store, short_description="store in long-term memory"),
         Tool("forget_fact", "Delete a stored fact by key. Asks for confirmation.",
              {"type": "object",
               "properties": {"key": {"type": "string"}}, "required": ["key"]},

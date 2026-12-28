@@ -318,6 +318,12 @@ class AgentWorker(QObject):
             while not done.wait(10):
                 waited += 10
                 self.log_line.emit(f"[watchdog] still working... {waited}s (thinking)")
+                try:
+                    _ve = getattr(self.agent, "_voice_engine", None)
+                    if _ve is not None:
+                        _ve.debug(f"watchdog: turn still running after {waited}s text={text!r}")
+                except Exception:
+                    pass
 
         threading.Thread(target=_watchdog, daemon=True).start()
         try:
@@ -332,6 +338,7 @@ class HudWindow(QMainWindow):
     voice_failed = Signal(str)
     voice_state = Signal(str)
     voice_log = Signal(str)
+    voice_partial = Signal(str)  # live captions while speaking
 
     def __init__(self, agent, voice: VoiceEngine | None = None) -> None:
         super().__init__()
@@ -383,6 +390,7 @@ class HudWindow(QMainWindow):
         self.voice_failed.connect(self._on_voice_failed)
         self.voice_state.connect(self._set_state)
         self.voice_log.connect(self._append_log)
+        self.voice_partial.connect(self._on_voice_partial)
         self._build_ui()
         threading.Thread(target=self._warm_app_index, daemon=True).start()
         self._clock_timer = QTimer(self)
@@ -630,8 +638,11 @@ class HudWindow(QMainWindow):
         def _warm() -> None:
             try:
                 self.voice_log.emit("[warm] loading brain into GPU/memory...")
+                # think=False: default thinking on Qwen holds the single
+                # llama slot for tens of seconds and starves the first
+                # real turn (live hang 2026-12-22: heard, then silence).
                 self.agent.router.chat(
-                    [{"role": "user", "content": "hi"}], [])
+                    [{"role": "user", "content": "hi"}], [], think=False)
                 self.voice_log.emit("[warm] brain ready")
             except Exception as exc:  # noqa: BLE001 - warm is best-effort
                 self.voice_log.emit(f"[warm] skipped ({exc})")
@@ -729,6 +740,16 @@ class HudWindow(QMainWindow):
             self._caption_pos = 0
             self._caption.setText("")
 
+    def _on_voice_partial(self, text: str) -> None:
+        """Live caption while the user speaks (Vosk partial, display-only):
+        show words as spoken; the final Whisper text replaces it on release."""
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return
+        self._caption_full = f'You: "{cleaned}" …'
+        self._caption_pos = len(self._caption_full)
+        self._caption.setText(self._caption_full)
+
     def _anim_tick(self) -> None:
         self._avatar.tick_anim()
         # typewriter effect for replies (with blinking block cursor)
@@ -760,6 +781,27 @@ class HudWindow(QMainWindow):
             350 * (len(lines) + 1),
             lambda: self._set_caption("CODE-02 online. All systems nominal. Say the word, boss."),
         )
+        # She speaks FIRST when turned on (Hermes-gadget ready chime,
+        # spoken): one short greeting via the normal speech pipeline.
+        # Uses the saved name when known; barge-in/hold interrupts it.
+        QTimer.singleShot(350 * (len(lines) + 2), self._greet_on_boot)
+
+    def _greet_on_boot(self) -> None:
+        try:
+            name = ""
+            try:
+                name = (self.agent.memory.list_facts().get("name") or "").strip()
+            except Exception:
+                name = ""
+            greeting = (f"Hello {name}, my lord. I am 02. All systems online. "
+                        "Say the word, and I am yours.") if name else (
+                "Hello, my lord. I am 02. All systems online. "
+                "Say the word, and I am yours.")
+            self._set_caption(greeting)
+            self._enqueue_speech(greeting)
+            self.voice.debug(f"boot greeting: {greeting!r}")
+        except Exception:
+            pass  # voice down: caption already shows the greeting
 
     THEMES = (
         (255, 31, 61, "CRIMSON"),
@@ -974,8 +1016,12 @@ class HudWindow(QMainWindow):
                 # _submit() clears the flag for the next turn's speech.
                 self._speaking.clear()
                 continue
-            self.voice_log.emit(f"[voice] speaking: {text[:60]}")
-            self.voice_state.emit("SPEAKING")
+            try:
+                self.voice_log.emit(f"[voice] speaking: {text[:60]}")
+                self.voice_state.emit("SPEAKING")
+            except RuntimeError:
+                self._speaking.clear()
+                return  # window destroyed (shutdown)
             if samples is not None:
                 self.voice.play_samples(samples[0], samples[1], stop_event=self._speech_stop)
             else:
@@ -1083,6 +1129,7 @@ class HudWindow(QMainWindow):
             text = self.voice.listen_one_shot(
                 stop_event=stop,
                 on_event=lambda kind, msg: self.voice_log.emit(f"[ear] {msg}"),
+                on_partial=lambda partial: self.voice_partial.emit(partial),
             )
             if text and text.strip():
                 self.voice_heard.emit(text.strip())

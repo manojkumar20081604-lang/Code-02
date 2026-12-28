@@ -1,6 +1,8 @@
 .env
+.qdrant-initialized
 data/
 workspace/
+tools/qdrant/qdrant.exe
 __pycache__/
 *.pyc
 *.pyo

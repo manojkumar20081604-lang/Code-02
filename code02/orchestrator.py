@@ -220,11 +220,122 @@ class Orchestrator:
             memory.delete_message(user_msg_id)  # no orphan user turns
             return ""  # superseded by a newer turn
         memory.add_message(session, "assistant", reply)
+        self._index_semantic(session, user_text, "user", user_msg_id)
+        self._index_semantic(session, reply, "assistant", None)
         self._state("IDLE")
         self.on_event("reply", reply)
         return reply
 
+    # -- Phase 4 semantic memory (best-effort, never blocks a turn) -------
+    def _index_semantic(self, session: str, content: str, role: str,
+                        message_id: int | None) -> None:
+        if not getattr(self.memory, "_semantic_enabled", True):
+            return
+        if not content or len(content.strip()) < 4:
+            return
+
+        def _work() -> None:
+            try:
+                from .ipc import get_default_client
+
+                get_default_client().call("memory_engine", "store", {
+                    "content": content[:4000],
+                    "session_id": session,
+                    "category": "knowledge",
+                    "daemon_source": "orchestrator",
+                    "message_id": message_id,
+                    "extra": {"role": role},
+                })
+            except Exception:
+                pass  # Qdrant down: SQLite remains authoritative
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _semantic_context(self, session: str, query: str) -> str:
+        """Top semantic hits for this question, as a system-prompt block.
+        Empty string when memory is disabled/down or no hits."""
+        try:
+            from .ipc import DaemonError, get_default_client
+
+            result = get_default_client().call("memory_engine", "search", {
+                "query": query, "session_id": session, "limit": 4,
+            })
+            hits = result.get("hits") or []
+        except Exception:
+            return ""
+        if not hits:
+            return ""
+        lines = "\n".join(f"- {h.get('snippet', '')}" for h in hits if h.get("snippet"))
+        return f"\n\nRelevant long-term memories (semantic recall):\n{lines}" if lines else ""
+
     # -- deterministic fast paths -----------------------------------------
+    def _last_conversation_reply(self, session: str) -> str:
+        """Answer 'do you know our last conversation?' from REAL stored
+        turns (cross-session) — never from the LLM's current window,
+        which just says 'we just started' (live bug 2026-12-22)."""
+        try:
+            # Latest real exchange before this launch (gap-anchored in
+            # Memory.previous_conversation), junk-filtered below.
+            turns = self.memory.previous_conversation(session, limit=30)
+        except Exception:
+            turns = []
+        user_turns = [t for t in turns if t.get("role") == "user"]
+        # Junk that must never be replayed as "our conversation":
+        # mock/demo replies, engine errors, clock answers, empty rows,
+        # and profanity-only test shouts. Summarize topics instead of
+        # reading raw transcript lines back (felt sick / robotic).
+        _junk = (
+            "mock reply", "demo mode", "couldn't reach any model",
+            "all providers unavailable", "i couldn't reach", "winerror",
+            "done: ", "unverified:", "failed:",
+            "calculate 12", "hello there",  # test-suite probes in old history
+        )
+
+        def _is_junk(content: str) -> bool:
+            low = (content or "").lower().strip()
+            if not low or len(low) < 4:
+                return True
+            if any(j in low for j in _junk):
+                return True
+            if re.fullmatch(r"(monday|tuesday|wednesday|thursday|friday|saturday|sunday)[,\s].*", low):
+                return True  # bare clock answer
+            if "fuck" in low or "shit" in low:
+                return True  # profanity tests are not conversation topics
+            return False
+
+        user_turns = [t for t in user_turns if not _is_junk(t.get("content", ""))]
+        if not user_turns:
+            return ("I don't have an earlier conversation saved yet, my lord. "
+                    "Everything we discussed just now is remembered from here on.")
+        # Human summary: topics + at most 3 real user lines, paraphrased
+        # short. Never dump raw transcript (that read like a robot log).
+        lines = []
+        for t in user_turns[-3:]:
+            text = (t.get("content") or "").strip().replace("\n", " ")
+            text = re.sub(r"\s+", " ", text).strip()
+            if len(text) > 110:
+                text = text[:110] + "…"
+            if text:
+                lines.append(text.rstrip("."))
+        topics = []
+        seen = set()
+        # Topics from the SAME recent real lines we quote (not ancient
+        # history) so the summary never contradicts the quotes.
+        for t in user_turns[-3:]:
+            low = (t.get("content") or "").lower()
+            for key in ("anime", "hacking", "song", "music", "youtube", "chrome",
+                        "firefox", "time", "news", "game", "emulator", "code"):
+                if key in low and key not in seen:
+                    seen.add(key)
+                    topics.append(key)
+        topic_text = f" You asked about {', '.join(topics)}." if topics else ""
+        if lines:
+            joined = "; ".join(f'"{line}"' for line in lines)
+            return ("Yes, my lord, I remember. Last time we talked about "
+                    + (", ".join(topics) if topics else "a few things") + ". "
+                    + f"You asked: {joined}.")
+        return "Yes, my lord, I remember our last conversation." + topic_text
+
     def _fast_path(self, text: str, session: str, epoch: int) -> str | None:
         low = text.lower().strip()
         clean_low = re.sub(r"[.!?]+$", "", low).strip()
@@ -241,6 +352,13 @@ class Orchestrator:
             return "Anytime, boss."
         if clean_low in ("bye", "goodbye", "bye 02", "goodbye 02"):
             return "Goodbye, boss. Standing by."
+        # Last-conversation recall: deterministic from stored turns.
+        # STRICT pattern (must name conversation/chat/talk + recall verb)
+        # — loose 'last time we' matched follow-ups like "Other than
+        # that, is there anything else?" and looped the same recall.
+        if re.search(r"\b(last|previous|past|earlier)\s+(conversation|chat|talk|discussion)\b", low) \
+                and any(w in low for w in ("know", "remember", "recall", "what", "about", "tell", "think")):
+            return self._last_conversation_reply(session)
         # time/date in natural phrasings: "what is your time now",
         # "how is the time", "what is the date today" — never hit the LLM.
         if "date" in low or ("time" in low and any(
@@ -284,9 +402,11 @@ class Orchestrator:
     def _llm_loop(self, user_text: str, session: str, epoch: int) -> str:
         self._state("THINKING")
         history = self.memory.recent(session, limit=6)
+        system_content = (self.blueprint.system_prompt + "\n\n"
+                          + self.memory.facts_prompt_block()
+                          + self._semantic_context(session, user_text))
         messages: list[dict] = [
-            {"role": "system",
-             "content": self.blueprint.system_prompt + "\n\n" + self.memory.facts_prompt_block()},
+            {"role": "system", "content": system_content},
         ]
         messages.extend(history[:-1])  # recent() already ends with current user msg
         messages.append({"role": "user", "content": user_text})

@@ -86,25 +86,6 @@ python main.py --provider llama
 `CODE02_LLAMA_MODEL` (must match `llama-server --alias`).
 `tools\llama-server.ps1 status|stop` manage the server.
 
-### Qwen4 35B-A3B Uncensored via Magnitude (streams from SSD)
-
-The `magnitude` provider talks to the local [Magnitude](https://magnitude.dev)
-service, which runs Hugging Face models too large for 16 GB RAM by streaming
-experts from the SSD. Install the CLI once, then pull the model:
-
-```powershell
-irm https://magnitude.dev/install.ps1 | iex    # CLI only, installs in ~/.magnitude
-magnitude models pull "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF:IQ2_XS"
-powershell -File tools\magnitude.ps1 start      # serves on 127.0.0.1:10100
-python main.py --provider magnitude
-```
-
-`.env` keys: `CODE02_MAGNITUDE_URL` (default
-`http://127.0.0.1:10100/inference/v1`) and `CODE02_MAGNITUDE_MODEL` (an exact
-ID from `http://127.0.0.1:10100/inference/v1/models`).
-`tools\magnitude.ps1 status|stop` manage the service. Stop `llama-server`
-first: the 35B model and Qwen 3.5 both want the GPU.
-
 ## Tests
 
 ```bash

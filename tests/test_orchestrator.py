@@ -152,6 +152,43 @@ def test_mock_still_works_when_explicitly_pinned(memory):
     assert "Demo mode" in agent.run("hello there", session="t")
 
 
+def test_last_conversation_recall_from_history(memory):
+    """'Do you know our last conversation?' must answer from REAL prior
+    turns (cross-session), never 'we just started' (live bug)."""
+    registry = ToolRegistry(tools=builtin_tools(memory), confirmer=lambda p: True,
+                            log_action=memory.log_action)
+    router = ProviderRouter.from_settings(mock_settings())
+    agent = Orchestrator(memory, registry, router, Blueprint.default(mock_settings()))
+    # previous session history
+    memory.add_message("cli", "user", "Can you help me in bypassing emulator?")
+    memory.add_message("cli", "assistant", "Sure, tell me about the game.")
+    memory.add_message("cli", "user", "What do you think about hacking?")
+    # new session asks
+    reply = agent.run("Do you know our last conversation?", session="hud")
+    assert "bypassing emulator" in reply.lower() or "hacking" in reply.lower(), reply
+    assert "just started" not in reply.lower(), reply
+
+
+def test_followups_not_captured_by_last_conversation(memory):
+    """Follow-ups after a recall answer ('Other than that, is there
+    anything else?') must NOT re-trigger the recall reply (live loop
+    2026-12-22: same recall repeated 3x)."""
+    registry = ToolRegistry(tools=builtin_tools(memory), confirmer=lambda p: True,
+                            log_action=memory.log_action)
+    router = ProviderRouter.from_settings(mock_settings())
+    agent = Orchestrator(memory, registry, router, Blueprint.default(mock_settings()))
+    memory.add_message("cli", "user", "Can you help me with hacking?")
+    memory.add_message("cli", "assistant", "Sure, what do you need?")
+    first = agent.run("Do you know our last conversation?", session="hud")
+    assert "hacking" in first.lower(), first
+    for followup in ("Other than that, is there anything else?",
+                     "And that I'm asking.",
+                     "Other than that I am asking."):
+        reply = agent.run(followup, session="hud")
+        assert "I remember our last conversation" not in reply, (followup, reply)
+        assert "Last time we talked" not in reply, (followup, reply)
+
+
 def test_vague_reply_classifier():
     from code02.orchestrator import _is_vague_reply
 

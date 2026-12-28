@@ -95,6 +95,10 @@ def test_clean_for_speech_strips_markup():
     assert "https://" not in cleaned
     assert cleaned == "Hello boss. check this out visit link now"
     assert clean_for_speech("failed: something broke") == "something broke"
+    # robot-feel symbols become pauses, never read aloud (live screenshot)
+    assert clean_for_speech("You: hello | 02: done: 408…") == "hello 408."
+    assert "|" not in clean_for_speech("a | b")
+    assert "…" not in clean_for_speech("wait…")
 
 
 def test_is_incomplete():
@@ -194,6 +198,34 @@ def test_listen_one_shot(monkeypatch):
         lambda stop_event=None, on_event=None, **kw: (np.zeros(16000, dtype=np.int16), 0.02))
     monkeypatch.setattr(engine, "_transcribe", lambda audio, peak=None: "Thank you.")
     assert engine.listen_one_shot() == ""
+
+
+def test_listen_one_shot_live_partial_callback(monkeypatch):
+    """Live captions: on_partial must be wired through to the partial
+    streamer (Vosk partials shown WHILE speaking; Whisper still decides
+    the final text). Streamer is stubbed — no mic needed."""
+    import threading
+
+    import numpy as np
+
+    engine = VoiceEngine()
+    streamed = []
+    monkeypatch.setattr(engine, "_vosk_available", lambda: True)
+
+    def fake_stream(stop_event, on_partial):
+        on_partial("hello can")
+        on_partial("hello can you help")
+
+    monkeypatch.setattr(engine, "_stream_partials", fake_stream)
+    monkeypatch.setattr(
+        engine, "_record_utterance",
+        lambda stop_event=None, on_event=None, **kw: (np.zeros(16000, dtype=np.int16), 0.3))
+    monkeypatch.setattr(engine, "_transcribe", lambda audio, peak=None: "Hello, can you help me?")
+    monkeypatch.setattr(engine, "unavailable_reason", lambda: "")
+    result = engine.listen_one_shot(
+        stop_event=threading.Event(), on_partial=streamed.append)
+    assert result == "Hello, can you help me?"
+    assert streamed == ["hello can", "hello can you help"]
 
 
 def test_listen_one_shot_hold_mode_flag(monkeypatch):
@@ -338,6 +370,27 @@ def test_text_similarity_echo_detection():
 
 def test_backend_name_is_a_known_engine():
     assert VoiceEngine().backend_name() in ("faster-whisper", "vosk")
+
+
+def test_whisper_speed_params(monkeypatch):
+    """Hearing latency fix: beam1 + vad off + short prompt (measured
+    ~3.6s vs ~4.3-6s on real captures, identical transcripts)."""
+    import numpy as np
+
+    engine = VoiceEngine()
+    seen = {}
+
+    class FakeModel:
+        def transcribe(self, audio, **kw):
+            seen.update(kw)
+            return [type("S", (), {"text": "hello there"})()], None
+
+    monkeypatch.setattr(engine, "_get_whisper_model", lambda: FakeModel())
+    audio = np.zeros(16000, dtype=np.int16)
+    assert engine._transcribe_whisper_audio(audio, peak=0.3) == "hello there"
+    assert seen["beam_size"] == 1
+    assert seen["vad_filter"] is False
+    assert len(seen["initial_prompt"]) < 80
 
 
 def test_autodetect_retry_skipped_when_quiet(monkeypatch):

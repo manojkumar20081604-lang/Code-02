@@ -89,8 +89,7 @@ class Blueprint:
     def default(cls, settings) -> "Blueprint":
         return cls(
             provider=settings.provider,
-            model=(settings.magnitude_model if settings.provider == "magnitude"
-                   else settings.llama_model if settings.provider == "llama"
+            model=(settings.llama_model if settings.provider == "llama"
                    else settings.ollama_model),
             parameters={"temperature": settings.temperature, "max_steps": settings.max_steps},
         )

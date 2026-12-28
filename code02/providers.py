@@ -2,8 +2,8 @@
 
 Patterns borrowed from DEWARAJ (complexity-based routing + failover with
 cooldown + response cache) and OpenJarvis (engine registry), hardened:
-- A local Magnitude service, a local llama.cpp server, and Ollama are the
-  local floor and need no key; boot never hard-requires any vendor key.
+- Ollama and a local llama.cpp server (HF GGUF) are the local floor and
+  need no key; boot never hard-requires any single vendor key.
 - Cloud profiles (OpenAI-compatible) join the chain only when their
   env key is present.
 - A provider that fails is rested (cooldown) instead of retried blindly.
@@ -287,25 +287,6 @@ class LlamaCppProvider(OpenAICompatProvider):
             return False, [str(exc)]
 
 
-class MagnitudeProvider(OpenAICompatProvider):
-    """Local Magnitude service (magnitudedev/magnitude) via its
-    OpenAI-compatible API. No API key is required on this computer."""
-
-    name = "magnitude"
-
-    def __init__(self, base_url: str, model: str, timeout: float = 300.0) -> None:
-        super().__init__("magnitude", base_url, "local", model, timeout)
-
-    def health(self) -> tuple[bool, list[str]]:
-        try:
-            resp = httpx.get(f"{self.base_url}/models", timeout=3.0)
-            resp.raise_for_status()
-            models = [m.get("id", "") for m in (resp.json() or {}).get("data", [])]
-            return True, models or [self.model]
-        except Exception as exc:  # noqa: BLE001 - health must never raise
-            return False, [str(exc)]
-
-
 # name -> (base_url, env key, default model)
 CLOUD_PROFILES: dict[str, tuple[str, str, str]] = {
     "openai": ("https://api.openai.com/v1", "OPENAI_API_KEY", "gpt-4o-mini"),
@@ -410,7 +391,6 @@ class ProviderRouter:
         profiles: dict[str, Provider] = {
             "ollama": OllamaProvider(settings.ollama_host, settings.ollama_model),
             "llama": LlamaCppProvider(settings.llama_url, settings.llama_model),
-            "magnitude": MagnitudeProvider(settings.magnitude_url, settings.magnitude_model),
         }
         if settings.provider == "mock":
             profiles = {"mock": MockProvider()}
@@ -431,8 +411,8 @@ class ProviderRouter:
             order = [self.pinned, *rest]
         else:
             score = complexity_score(user_text)
-            local = [n for n in ("magnitude", "llama", "ollama") if n in self.profiles]
-            cloud = [n for n in self.profiles if n not in ("magnitude", "llama", "ollama", "mock")]
+            local = [n for n in ("llama", "ollama") if n in self.profiles]
+            cloud = [n for n in self.profiles if n not in ("llama", "ollama", "mock")]
             if score >= 6 and cloud:
                 order = cloud + local
             elif score <= 3:
@@ -441,7 +421,7 @@ class ProviderRouter:
                 order = cloud + local if cloud else local
         if self.settings.provider == "mock":
             return ["mock"]
-        # Local engines (Magnitude / llama.cpp / Ollama) are the floor; keep one reachable.
+        # Local engines (llama.cpp / Ollama) are the floor; keep one reachable.
         # Mock is excluded unless explicitly pinned (--provider mock):
         # silently answering "Demo mode" hid real engine outages.
         real = [n for n in order if n in self.profiles and n != "mock"]
@@ -454,11 +434,13 @@ class ProviderRouter:
         generating). Wait briefly and retry the SAME provider before
         failing over — with the slot lock held this only triggers for
         cross-process contention, which is exactly the live failure.
+        Acquisition is TIMED: a stuck warm-up/other turn must fail over
+        honestly after ~20s, never hang the HUD silently forever.
         """
         lock = getattr(provider, "_acquire_slot", None)
         ctx = lock() if lock is not None else None
-        if ctx is not None:
-            ctx.__enter__()
+        if ctx is not None and not ctx.acquire(timeout=20):
+            raise ProviderUnavailable("llama slot busy >20s (warm-up or stuck turn held it)")
         try:
             for attempt in range(4):
                 try:
@@ -476,13 +458,13 @@ class ProviderRouter:
             raise ProviderUnavailable("llama slot still busy after retries")
         finally:
             if ctx is not None:
-                ctx.__exit__(None, None, None)
+                ctx.release()
 
     def _call_stream_with_retry(self, provider, messages, tools, user_text, on_delta, think) -> LLMResponse:
         lock = getattr(provider, "_acquire_slot", None)
         ctx = lock() if lock is not None else None
-        if ctx is not None:
-            ctx.__enter__()
+        if ctx is not None and not ctx.acquire(timeout=20):
+            raise ProviderUnavailable("llama slot busy >20s (warm-up or stuck turn held it)")
         try:
             for attempt in range(4):
                 streamed: list[str] = []
@@ -517,7 +499,7 @@ class ProviderRouter:
             raise ProviderUnavailable("llama slot still busy after retries")
         finally:
             if ctx is not None:
-                ctx.__exit__(None, None, None)
+                ctx.release()
 
     def chat(self, messages, tools, user_text: str = "", think: bool | None = None) -> LLMResponse:
         live = bool(set(re.findall(r"[a-z]+", user_text.lower())) & _LIVE_WORDS)

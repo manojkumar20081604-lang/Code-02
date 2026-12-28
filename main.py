@@ -83,7 +83,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--doctor", action="store_true", help="run diagnostics and exit")
     parser.add_argument("--arena", action="store_true", help="run offline Arena benchmark and exit")
     parser.add_argument("--provider", default=None,
-                        help="provider pin: auto|magnitude|llama|ollama|mock|<cloud name>")
+                        help="provider pin: auto|ollama|llama|mock|<cloud name>")
     parser.add_argument("--session", default="cli")
     parser.add_argument("--clear", action="store_true", help="clear this session's history first")
     args = parser.parse_args(argv)

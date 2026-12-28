@@ -46,13 +46,14 @@ class Settings:
     # local llama.cpp server (HF GGUF; OpenAI-compatible, no API key needed)
     llama_url: str = field(default_factory=lambda: _env("CODE02_LLAMA_URL", "http://127.0.0.1:8080/v1"))
     llama_model: str = field(default_factory=lambda: _env("CODE02_LLAMA_MODEL", "qwen3.5-9b-uncensored"))
-    # local Magnitude service (HF models; OpenAI-compatible, no key needed)
-    magnitude_url: str = field(default_factory=lambda: _env("CODE02_MAGNITUDE_URL", "http://127.0.0.1:10100/inference/v1"))
-    magnitude_model: str = field(default_factory=lambda: _env(
-        "CODE02_MAGNITUDE_MODEL",
-        "hf:AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/Qwen4-35B-A3B-Uncensored-AD-IQ2_XS-00001-of-00002.gguf"))
     temperature: float = 0.3
     max_steps: int = 6
+    # Phase 4 semantic memory (Qdrant + nomic-embed-text). Local-only.
+    qdrant_url: str = field(default_factory=lambda: _env("CODE02_QDRANT_URL", "http://127.0.0.1:6333"))
+    embed_model: str = field(default_factory=lambda: _env("CODE02_EMBED_MODEL", "nomic-embed-text"))
+    semantic_memory: bool = field(
+        default_factory=lambda: _env("CODE02_SEMANTIC_MEMORY", "true").lower()
+        not in ("false", "0", "no"))
     # paths (created on demand, gitignored)
     data_dir: Path = field(default_factory=lambda: ROOT / "data")
     workspace_dir: Path = field(default_factory=lambda: ROOT / "workspace")
@@ -61,6 +62,10 @@ class Settings:
     @property
     def db_path(self) -> Path:
         return self.data_dir / "code02.db"
+
+    @property
+    def snapshots_dir(self) -> Path:
+        return self.data_dir / "snapshots"
 
     @property
     def models_dir(self) -> Path:
