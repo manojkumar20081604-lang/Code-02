@@ -48,6 +48,96 @@ def _http_error_message(name: str, exc: httpx.HTTPError) -> str:
     return f"{name} request failed: {exc}"
 
 
+_TOOL_MARKUP_RE = re.compile(r"<tool[_ >].*?(?:</tool[_ >][^>]*>|$)", re.IGNORECASE | re.DOTALL)
+_THINK_RE = re.compile(r"<think>.*?</think>\s*|^.*?</think>\s*", re.IGNORECASE | re.DOTALL)
+# Partial markup at buffer tail (streaming tokens): <tool, </tool_call, <fun...
+_PARTIAL_MARKUP_TAIL = re.compile(
+    r"<(?:/?t(?:o(?:o(?:l(?:[_ ][a-z_]*)?)?)?)?|/?f(?:u(?:n(?:c(?:t(?:i(?:o(?:n)?)?)?)?)?)?)?|/?[a-z_]*)$",
+    re.IGNORECASE)
+
+
+def strip_tool_markup(text: str) -> str:
+    """Remove raw <tool_call>/<think> blocks leaked into content.
+
+    OpenJarvis pattern (agents/_stubs.py `_strip_think_tags`): full
+    blocks first, then leading reasoning before a bare close tag.
+    If ONLY markup remains, returns '' so the orchestrator's no-tools
+    retry produces a real answer. Partial trailing fragments
+    ('<tool', '_call>') from token-split streams are also dropped."""
+    if not text:
+        return text
+    cleaned = _THINK_RE.sub(" ", text)
+    cleaned = _TOOL_MARKUP_RE.sub(" ", cleaned)
+    cleaned = re.sub(r"<[^>]+>", " ", cleaned)
+    cleaned = _PARTIAL_MARKUP_TAIL.sub(" ", cleaned)
+    # Leftover fragments of split tags (_call>, tion=> ...) at edges
+    cleaned = re.sub(r"(?:^|\s)(?:tool[_ ]?call|function=?|/function|/tool[_ ]?call)(?:\s|$)", " ", cleaned, flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+class MarkupStreamFilter:
+    """Stateful filter for streamed deltas: holds back any suffix that
+    could be the start of a markup block until more tokens arrive, so
+    split tokens ('<tool' + '_call>') can never leak to speech."""
+
+    def __init__(self) -> None:
+        self._held = ""
+        self._in_block = False
+        self._close_tag = "</tool_call>"
+
+    def feed(self, delta: str) -> str:
+        buf = self._held + (delta or "")
+        self._held = ""
+        out: list[str] = []
+        i = 0
+        while i < len(buf):
+            if self._in_block:
+                # Swallow until the matching close tag.
+                close = buf.lower().find(self._close_tag, i)
+                if close == -1:
+                    self._held = buf[i:]
+                    break
+                i = close + len(self._close_tag)
+                gt = buf.find(">", i)
+                i = (gt + 1) if gt != -1 else len(buf)
+                self._in_block = False
+                continue
+            idx = buf.find("<", i)
+            if idx == -1:
+                out.append(buf[i:])
+                break
+            out.append(buf[i:idx])
+            rest = buf[idx:]
+            low = rest.lower()
+            if ">" not in rest:
+                # Possible split tag start: hold it.
+                self._held = rest
+                break
+            # Complete opening tag: is it a markup block?
+            tag_end = rest.find(">")
+            tag = rest[1:tag_end].strip().lower()
+            if tag.startswith("tool") or tag == "think" or tag.startswith("function"):
+                self._in_block = True
+                self._close_tag = "</think>" if tag == "think" else "</tool_call>"
+                if tag.startswith("function"):
+                    self._close_tag = "</function>"
+                i = idx + tag_end + 1
+                continue
+            # Ordinary tag (<b>, <br>): drop the tag, keep text after.
+            i = idx + tag_end + 1
+        joined = "".join(out)
+        # Preserve single-space token boundaries (strip only markup):
+        cleaned = _THINK_RE.sub(" ", joined)
+        cleaned = _TOOL_MARKUP_RE.sub(" ", cleaned)
+        cleaned = re.sub(r"<[^>]+>", " ", cleaned)
+        cleaned = _PARTIAL_MARKUP_TAIL.sub(" ", cleaned)
+        return re.sub(r"[ \t]{2,}", " ", cleaned)
+
+    def flush(self) -> str:
+        held, self._held = self._held, ""
+        return strip_tool_markup(held)
+
+
 @dataclass
 class LLMResponse:
     content: str = ""
@@ -57,6 +147,9 @@ class LLMResponse:
     @property
     def has_tool_calls(self) -> bool:
         return bool(self.tool_calls)
+
+    def sanitized_content(self) -> str:
+        return strip_tool_markup(self.content or "")
 
 
 class Provider(Protocol):

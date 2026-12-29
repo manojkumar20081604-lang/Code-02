@@ -131,8 +131,16 @@ def should_require_wake(required: bool, last_cmd_at: float | None,
 def clean_for_speech(text: str) -> str:
     """Strip written-style markup so TTS sounds like a person talking:
     no markdown, lists, code ticks, links, or status words read aloud.
-    Symbols read out loud (pipes, ellipses) become natural pauses."""
+    Symbols read out loud (pipes, ellipses) become natural pauses.
+    Raw LLM tool markup (<tool_call>...) is removed entirely — Qwen
+    sometimes emits it as content and it must never be spoken."""
     cleaned = text
+    # Drop whole tool-call blocks first (content may wrap spoken text).
+    cleaned = re.sub(r"<tool[_ ]?call>.*?</tool[_ ]?call>", " ", cleaned,
+                     flags=re.IGNORECASE | re.DOTALL)
+    cleaned = re.sub(r"<tool[_ ]?call>.*$", " ", cleaned,
+                     flags=re.IGNORECASE | re.DOTALL)
+    cleaned = re.sub(r"<[^>]+>", " ", cleaned)  # any residual tags
     cleaned = re.sub(r"^(done|unverified|failed|ask|started):\s*", "", cleaned)
     cleaned = re.sub(r"\[([^\]]+)\]\((https?://[^)]+)\)", r"\1", cleaned)
     cleaned = re.sub(r"https?://\S+", "link", cleaned)

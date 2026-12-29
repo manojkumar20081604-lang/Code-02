@@ -27,8 +27,24 @@ def strip_wake(text: str) -> str:
 
 def _web_query(low: str) -> str | None:
     """Route news/web questions to the search tool deterministically:
-    'latest cybersecurity news', 'search for flights', 'news about X'."""
+    'latest cybersecurity news', 'search for flights', 'news about X'.
+
+    Command preambles are stripped first ('i want you to play the rest
+    of the security news' must search 'security', not the sentence —
+    live garble 2026-12-28)."""
     text = low.strip().rstrip(".!?")
+    # Explicit searches are already clean — never mangle them.
+    if not re.match(r"^(?:search for|google|look up)\b", text):
+        # Strip command filler around news phrasing only:
+        # 'i want you to play the rest of the real world side of the
+        #  security news' -> 'security news'
+        text = re.sub(
+            r"^(?:i want you to|please|can you|tell me|give me|show me|"
+            r"read me|play|tell|give|show|read|find|look for|get)\b[\s\S]*?"
+            r"(?=(?:the\s+)?(?:latest|current|recent)\b|news\b|\w[\w ]*?\s+news$)",
+            "", text)
+        text = re.sub(r"\b(?:rest|remaining|real world side|full|complete|play)\b", " ", text)
+        text = re.sub(r"\s+", " ", text).strip(" ,")
     patterns = [
         r"(?:latest|current|recent)\s+(.+?)(?:\s+news)?$",
         r"(?:search for|google|look up)\s+(.+)$",
@@ -42,21 +58,49 @@ def _web_query(low: str) -> str | None:
             query = match.group(1).strip() if match.lastindex else ""
             query = re.sub(r"\s+news$", "", query).strip()
             query = re.sub(r"^(the|a|an)\s+", "", query)
+            # Drop dangling filler any preamble pass left behind.
+            query = re.sub(r"^(?:of\s+the\s+|the\s+|of\s+)+", "", query)
+            query = re.sub(r"\s+", " ", query).strip()
             if query and "file" not in query and len(query) >= 3:
                 return query
     return None
 
 
 def _news_reply(tool_text: str, topic: str) -> str:
-    """Build a speakable headlines reply from web_search tool output."""
+    """Build a speakable headlines reply from web_search tool output.
+    English-only titles are spoken (Bing RSS often returns non-English
+    results — reading them aloud was the live 'fake news' complaint);
+    the rest stay in the activity log."""
     titles = []
     for line in tool_text.splitlines():
         stripped = line.strip()
         if stripped.startswith("- ") and not stripped.startswith("- http"):
             titles.append(stripped[2:].strip())
-    titles = [t for t in titles if t][:4]
+
+    _NON_ENGLISH_WORDS = {
+        # Italian/Spanish/French function words (present in the live
+        # Bing RSS results — all-ASCII, so the ratio check passes them)
+        "contattare", "assistenza", "messaggi", "numero", "cosa", "sono",
+        "della", "delle", "degli", "come", "perche", "perché", "notizie",
+        "ultime", "accesso", "account", "password", "recuperare",
+        "kontakt", "hilfe", "anmelden", "noticias", "últimas", "cuenta",
+        "les", "des", "une", "avec", "pour", "dans", "est", "sont",
+    }
+
+    def _looks_english(t: str) -> bool:
+        letters = [c for c in t if c.isalpha()]
+        if not letters:
+            return False
+        ascii_ratio = sum(1 for c in letters if ord(c) < 128) / len(letters)
+        if ascii_ratio <= 0.85:
+            return False
+        words = {w.strip(".,:;!?\"'()[]").lower() for w in t.split()}
+        return not (words & _NON_ENGLISH_WORDS)
+
+    titles = [t for t in titles if t and _looks_english(t)][:4]
     if not titles:
-        return f"I couldn't find fresh news about {topic} right now."
+        return (f"I found news about {topic}, but the top results weren't in English, "
+                "so I won't read them aloud. Full links are in the activity log.")
     joined = ". ".join(t.rstrip(".") for t in titles)
     return f"Latest news on {topic}: {joined}. Full links are in the activity log."
 
@@ -107,13 +151,29 @@ def extract_complete_sentences(buffer: str) -> tuple[list[str], str]:
 
 
 def _open_target(low: str) -> str | None:
-    """'open firefox' / 'can you open my firefox' -> 'firefox'."""
+    """'open firefox' / 'can you open my firefox' -> 'firefox'.
+    Also mid-sentence ('we are open everyone' garble, 'please open x')."""
+    text = low.strip().rstrip(".!?")
     match = re.match(
         r"^(?:hey 02[,\s]+)?(?:can you\s+|please\s+)?(?:open|launch|start)\s+"
-        r"(?:my\s+|the\s+)?(.+)$", low.strip().rstrip(".!?"))
-    if not match:
-        return None
-    return match.group(1).strip() or None
+        r"(?:my\s+|the\s+)?(.+)$", text)
+    if match:
+        return match.group(1).strip() or None
+    # Mid-sentence open ONLY for known app/site words ("... open
+    # youtube ...") — free-form capture misroutes questions like
+    # "some open question here" into open_app (regression test).
+    _OPEN_WORDS = (
+        "youtube", "google", "github", "chrome", "firefox", "notepad",
+        "spotify", "calculator", "explorer", "code", "vscode", "whatsapp",
+        "telegram", "discord", "steam", "settings",
+    )
+    m2 = re.search(r"\b(?:open|launch|start)\s+(?:my\s+|the\s+)?([a-z][a-z0-9 ]{0,30})$", text)
+    if m2:
+        target = m2.group(1).strip()
+        first = target.split()[0] if target else ""
+        if first in _OPEN_WORDS:
+            return first
+    return None
 
 
 def _play_youtube_query(low: str) -> str | None:
@@ -123,15 +183,19 @@ def _play_youtube_query(low: str) -> str | None:
 
 
 def _play_song_query(low: str) -> str | None:
-    """'play tamil songs on youtube' / 'i told you say any songs' -> query."""
+    """'play tamil songs on youtube' / 'i told you say any songs' /
+    'can you hear any tamil song' -> query. Broader verb set (hear/
+    listen/put) so natural phrasings route to playback, not chat."""
     yt = _play_youtube_query(low)
     if yt:
         return yt
     if ("song" in low or "music" in low) and any(
-            v in low for v in ("play", "player", "say", "sing")):
-        stop = {"i", "told", "you", "play", "player", "say", "sing", "a", "any",
-                "some", "on", "youtube", "for", "me", "the", "please", "can", "to",
-                "in", "it", "that", "this"}
+            v in low for v in ("play", "player", "say", "sing", "hear",
+                               "listen", "put", "open")):
+        stop = {"i", "told", "you", "play", "player", "say", "sing", "hear",
+                "listen", "put", "open", "a", "any", "some", "on", "youtube",
+                "for", "me", "the", "please", "can", "to", "in", "it", "that",
+                "this", "your", "d", "device"}
         words = [w for w in re.findall(r"[a-z0-9]+", low) if w not in stop]
         return " ".join(words) or None
     return None
@@ -207,7 +271,11 @@ class Orchestrator:
         user_msg_id = memory.add_message(session, "user", user_text)
         self._log(f"You: {user_text}")
 
-        reply = self._fast_path(user_text, session, my_epoch)
+        # Deterministic intent routing FIRST (OpenJarvis pattern):
+        # open/play/close/stop/brief/routine never reach the LLM.
+        reply = self._intent_path(user_text, session, my_epoch)
+        if reply is None:
+            reply = self._fast_path(user_text, session, my_epoch)
         if reply is None:
             try:
                 reply = self._llm_loop(user_text, session, my_epoch)
@@ -293,6 +361,42 @@ class Orchestrator:
             return ""
         lines = "\n".join(f"- {h.get('snippet', '')}" for h in hits if h.get("snippet"))
         return f"\n\nRelevant long-term memories (semantic recall):\n{lines}" if lines else ""
+
+    # -- deterministic intent routing (OpenJarvis pattern) -----------------
+    def _intent_path(self, user_text: str, session: str, epoch: int) -> str | None:
+        """Execute a classified intent directly. None = conversational,
+        fall through to fast paths / LLM. Verified launches: open_app
+        results are checked (window/process truth), never assumed."""
+        try:
+            from .intents import classify_intent
+        except Exception:
+            return None
+        intent = classify_intent(user_text)
+        if intent.kind == "chat":
+            return None
+        if intent.kind == "routine":
+            routine = intent.extras.get("routine") or {}
+            result = self._run_tool("add_routine", routine, session, epoch)
+            clean = re.sub(r"^(done|unverified|failed|ask|started):\s*", "", result).strip()
+            return clean[0].upper() + clean[1:] if clean else result
+        if intent.kind == "brief":
+            return self._run_tool("morning_briefing", {}, session, epoch)
+        if intent.kind == "recall":
+            return self._last_conversation_reply(session)
+        if intent.kind == "stop_music":
+            return self._run_tool("stop_music", {}, session, epoch)
+        if intent.kind == "close" and intent.app:
+            return self._run_tool("close_app", {"name": intent.app}, session, epoch)
+        if intent.kind == "play" and intent.query:
+            return self._run_tool("play_song", {"query": intent.query}, session, epoch)
+        if intent.kind == "open" and intent.app:
+            opened = self._run_tool("open_app", {"name": intent.app}, session, epoch)
+            also = intent.extras.get("also_play")
+            if also:
+                played = self._run_tool("play_song", {"query": also}, session, epoch)
+                return f"{opened} {played}".strip()
+            return opened
+        return None
 
     # -- deterministic fast paths -----------------------------------------
     def _last_conversation_reply(self, session: str) -> str:
@@ -419,12 +523,29 @@ class Orchestrator:
         if low.strip() in ("stop music", "stop song", "stop the music", "stop playing") \
                 or low.startswith("stop music") or low.startswith("stop the music"):
             return self._run_tool("stop_music", {}, session, epoch)
+        # Open BEFORE play: "Open YouTube in my browser and play some
+        # songs" must open the app/site, not hijack into play_song
+        # (live bug: every open+play phrasing became a music search tab).
+        open_name = _open_target(low)
+        if open_name:
+            # Strip trailing "… and play …" / "in my browser" so the
+            # target resolves cleanly ("youtube in my browser and play
+            # some songs" -> "youtube").
+            target = re.sub(
+                r"\s+(and\s+play|in\s+(my|the)\s+browser|in\s+browser).*$",
+                "", open_name).strip()
+            # If the user ALSO asked to play music, open first, then play.
+            song_query = _play_song_query(low)
+            opened = self._run_tool(
+                "open_app", {"name": target or open_name}, session, epoch)
+            if song_query:
+                played = self._run_tool(
+                    "play_song", {"query": song_query}, session, epoch)
+                return f"{opened} {played}".strip()
+            return opened
         song_query = _play_song_query(low)
         if song_query:
             return self._run_tool("play_song", {"query": song_query}, session, epoch)
-        open_name = _open_target(low)
-        if open_name:
-            return self._run_tool("open_app", {"name": open_name}, session, epoch)
         if "first profile" in low and ("login" in low or "sign in" in low or "profile" in low):
             return self._run_tool("login_first_profile", {}, session, epoch)
         if _is_profile_login(low):
@@ -472,13 +593,25 @@ class Orchestrator:
         called: set[tuple[str, str]] = set()
         stream_buffer = ""
 
+        from .providers import MarkupStreamFilter, strip_tool_markup
+
+        _markup_filter = MarkupStreamFilter()
+
         def _on_delta(delta: str) -> None:
             nonlocal stream_buffer
+            # Streaming-safe: holds back partial '<tool...' fragments so
+            # split tokens can never reassemble into spoken markup
+            # (OpenJarvis boundary-sanitization pattern).
+            delta = _markup_filter.feed(delta or "")
+            if not delta:
+                return
             stream_buffer += delta
             sentences, stream_buffer = extract_complete_sentences(stream_buffer)
             if self.on_sentence:
                 for sent in sentences:
-                    self.on_sentence(sent)
+                    clean = strip_tool_markup(sent)
+                    if clean:
+                        self.on_sentence(clean)
 
         for _step in range(self.blueprint.parameters.get("max_steps", 6) or 6):
             if epoch != self._epoch or self.cancel_event.is_set():
@@ -494,7 +627,9 @@ class Orchestrator:
                 response = self.router.chat(
                     messages, tools, user_text=user_text, think=False)
             if not response.has_tool_calls:
-                content = response.content or ""
+                from .providers import strip_tool_markup
+
+                content = strip_tool_markup(response.content or "")
                 if not content.strip():
                     # Bonsai sometimes returns empty content when tool
                     # schemas are attached — one retry without tools, with
@@ -503,15 +638,21 @@ class Orchestrator:
                     retry = self.router.chat(
                         [messages[0], {"role": "user", "content": user_text}], [],
                         think=False)
-                    content = retry.content or ""
+                    content = strip_tool_markup(retry.content or "")
                     if self.on_sentence and content.strip():
                         from .voice import chunk_sentences
 
                         for sent in chunk_sentences(content):
                             self.on_sentence(sent)
                         stream_buffer = ""
+                # Flush any held-back partial markup fragment, then tail.
+                _flushed = _markup_filter.flush()
+                if _flushed:
+                    stream_buffer += _flushed
                 if self.on_sentence and stream_buffer.strip():
-                    self.on_sentence(stream_buffer.strip())
+                    tail = strip_tool_markup(stream_buffer.strip())
+                    if tail:
+                        self.on_sentence(tail)
                     stream_buffer = ""
                 if not content.strip():
                     return "I heard you, but I could not form an answer. Please ask again."

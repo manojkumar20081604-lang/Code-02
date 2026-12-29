@@ -18,6 +18,83 @@ extern "system" {
     fn ShowWindow(hwnd: HWND, nCmdShow: i32) -> i32;
 }
 
+#[link(name = "shell32")]
+extern "system" {
+    fn ShellExecuteW(
+        hwnd: HWND,
+        lpOperation: *const u16,
+        lpFile: *const u16,
+        lpParameters: *const u16,
+        lpDirectory: *const u16,
+        nShowCmd: i32,
+    ) -> isize;
+}
+
+const SW_SHOWNORMAL: i32 = 1;
+
+/// Resolve the default browser executable from the https UserChoice
+/// ProgId open-command (ChromeHTML -> chrome.exe). Returns None when
+/// the association is missing/unparseable.
+pub fn default_browser_exe() -> Option<String> {
+    let prog_id = std::process::Command::new("reg")
+        .args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice",
+            "/v", "ProgId",
+        ])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&prog_id.stdout);
+    let prog = text
+        .lines()
+        .find_map(|l| l.split("REG_SZ").nth(1))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())?;
+    let key = format!(r"HKCR\{prog}\shell\open\command");
+    let out = std::process::Command::new("reg")
+        .args(["query", &key, "/ve"])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let cmd = text
+        .lines()
+        .find_map(|l| l.split("REG_SZ").nth(1))?
+        .trim()
+        .trim_matches('"');
+    // Command looks like: C:\...\chrome.exe --single-argument %1
+    let exe = cmd.split('"').next().unwrap_or(cmd).trim();
+    let exe = exe.split(" --").next().unwrap_or(exe).trim();
+    if exe.is_empty() {
+        None
+    } else {
+        Some(exe.to_string())
+    }
+}
+
+/// Open a URL/path with its registered handler (default browser for
+/// http(s)) via ShellExecute — bypasses Explorer, whose URL handoff
+/// opens a file window on this PC (live bug 2026-12-29).
+/// Returns true when the shell accepted the request (>32).
+pub fn shell_open(target: &str) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    let wide = |s: &str| -> Vec<u16> {
+        std::ffi::OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    };
+    let op = wide("open");
+    let file = wide(target);
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    result > 32
+}
+
 const WM_CLOSE: u32 = 0x0010;
 const SW_RESTORE: i32 = 9;
 

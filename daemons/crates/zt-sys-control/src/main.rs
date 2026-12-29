@@ -301,12 +301,8 @@ fn launch_app(name: &str) -> Result<String, String> {
             "I don't know how to open '{name}' on this PC. Try an installed app name like Firefox, Chrome, Notepad, or YouTube."
         )),
         Some(Resolved::Url(url)) => {
-            spawn_detached("explorer.exe", &[&url]);
-            Ok(if url.contains("youtube") {
-                format!("Opened {name} in your browser.")
-            } else {
-                format!("Opened {name} in your browser.")
-            })
+            open_url_in_browser(&url);
+            Ok(format!("Opened {name} in your browser."))
         }
         Some(Resolved::Shell(appid)) => {
             let target = format!("shell:AppsFolder\\{appid}");
@@ -391,94 +387,174 @@ fn login_first_profile_impl() -> Result<String, String> {
 }
 
 // --------------------------------------------------------------- music
-fn music_cache_dir() -> PathBuf {
-    data_dir().join("music-cache")
+// Download (Rust) + playback (Python frontend sounddevice), mirroring
+// Python _download_song exactly: venv `python -m yt_dlp`, bundled
+// imageio-ffmpeg, shared data/music/cache-<slug>.wav. Returns JSON
+// {"text": ..., "file": "<path>"} so the frontend plays the file;
+// browser-search text when yt-dlp is genuinely unavailable.
+fn music_dir() -> PathBuf {
+    data_dir().join("music")
 }
 
-fn music_state_path() -> PathBuf {
-    data_dir().join("music-state.json")
+fn venv_python() -> PathBuf {
+    // Sibling 02 project's venv is the canonical env (see runbook).
+    let candidate = repo_root()
+        .parent()
+        .map(|p| p.join("02").join(".venv").join("Scripts").join("python.exe"));
+    match candidate {
+        Some(p) if p.is_file() => p,
+        _ => PathBuf::from("python"),
+    }
 }
 
-fn play_song_impl(query: &str) -> String {
-    let _ = stop_music_impl();
-    let cache = music_cache_dir();
-    let _ = std::fs::create_dir_all(&cache);
-    let safe: String = query.chars().map(|c| if c.is_alphanumeric() || c == ' ' { c } else { '_' }).collect();
-    let cached = cache.join(format!("{}.wav", safe.trim().to_lowercase().replace(' ', "_")));
-    let wav_path = if cached.is_file() {
-        cached.clone()
-    } else {
-        let out_template = cache.join("dl-%(id)s.%(ext)s");
-        let yt_dlp = which("yt-dlp").unwrap_or_else(|| "yt-dlp".to_string());
-        let ok = Command::new(&yt_dlp)
-            .args([
-                "-x", "--audio-format", "wav",
-                "-o", &out_template.to_string_lossy(),
-                "--no-warnings", "-q",
-                &format!("ytsearch1:{query}"),
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if !ok {
-            // Browser fallback (Python parity).
-            let url = format!(
-                "https://www.youtube.com/results?search_query={}",
-                query.replace(' ', "+")
-            );
-            spawn_detached("explorer.exe", &[&url]);
-            return format!("Couldn't play directly — opened YouTube search for {query} in your browser.");
+fn bundled_ffmpeg() -> Option<String> {
+    let py = venv_python();
+    let site = py.parent()?.parent()?.join("Lib").join("site-packages")
+        .join("imageio_ffmpeg").join("binaries");
+    if let Ok(rd) = std::fs::read_dir(&site) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().map(|x| x == "exe").unwrap_or(false) {
+                return Some(p.to_string_lossy().to_string());
+            }
         }
-        // newest wav in cache
-        let mut best: Option<PathBuf> = None;
-        let mut best_ts = 0u64;
-        if let Ok(rd) = std::fs::read_dir(&cache) {
-            for e in rd.flatten() {
-                let p = e.path();
-                if p.extension().map(|x| x == "wav").unwrap_or(false) {
-                    let ts = e.metadata().and_then(|m| m.modified()).ok()
-                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                        .map(|d| d.as_secs()).unwrap_or(0);
-                    if ts >= best_ts {
-                        best_ts = ts;
-                        best = Some(p);
-                    }
+    }
+    None
+}
+
+fn slugify(query: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for c in query.to_lowercase().chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+            last_dash = false;
+        } else if !last_dash && !out.is_empty() {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    let s = out.trim_matches('-');
+    let truncated: String = s.chars().take(60).collect();
+    if truncated.is_empty() { "song".to_string() } else { truncated }
+}
+
+/// Open a URL in the DEFAULT browser executable directly (resolved
+/// from the https UserChoice ProgId). Falls back to ShellExecute,
+/// then explorer.exe as last resort. NEVER explorer-first: on this
+/// PC `explorer.exe <url>` opens a file window (live bug).
+fn open_url_in_browser(url: &str) {
+    if let Some(exe) = win32::default_browser_exe() {
+        if spawn_detached(&exe, &[url]) {
+            return;
+        }
+        tracing::warn!(exe, url, "default browser spawn failed; trying ShellExecute");
+    }
+    if !win32::shell_open(url) {
+        spawn_detached("explorer.exe", &[url]);
+    }
+}
+
+fn browser_fallback(query: &str) -> Value {
+    let url = format!(
+        "https://www.youtube.com/results?search_query={}",
+        query.replace(' ', "+")
+    );
+    open_url_in_browser(&url);
+    json!({"text": format!("Couldn't play directly — opened YouTube search for {query} in your browser.")})
+}
+
+fn play_song_value(query: &str) -> Value {
+    let dir = music_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let cached = dir.join(format!("cache-{}.wav", slugify(query)));
+    if cached.is_file() {
+        if let Ok(m) = std::fs::metadata(&cached) {
+            if m.len() > 1000 {
+                return json!({"text": format!("Playing {query}."), "file": cached.to_string_lossy()});
+            }
+        }
+    }
+    // clear stale song-* downloads (Python parity)
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with("song-") {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    let ffmpeg = match bundled_ffmpeg() {
+        Some(f) => f,
+        None => {
+            tracing::warn!(query, "play_song: bundled ffmpeg not found");
+            return browser_fallback(query);
+        }
+    };
+    let template = dir.join("song-%(id)s.%(ext)s");
+    let py = venv_python();
+    let output = Command::new(&py)
+        .args([
+            "-m", "yt_dlp", "--no-warnings", "-x",
+            "--audio-format", "wav",
+            "--ffmpeg-location", &ffmpeg,
+            "-o", &template.to_string_lossy(),
+            &format!("ytsearch1:{query}"),
+        ])
+        .output();
+    let ok = match &output {
+        Ok(o) if o.status.success() => true,
+        Ok(o) => {
+            let err = String::from_utf8_lossy(&o.stderr).chars().take(500).collect::<String>();
+            let out = String::from_utf8_lossy(&o.stdout).chars().take(300).collect::<String>();
+            tracing::warn!(query, %ffmpeg, py = %py.display(), "play_song yt-dlp failed status={} stderr={} stdout={}", o.status, err.trim(), out.trim());
+            false
+        }
+        Err(e) => {
+            tracing::warn!(query, "play_song spawn failed: {e} (py={})", py.display());
+            false
+        }
+    };
+    if !ok {
+        return browser_fallback(query);
+    }
+    // newest song-*.wav
+    let mut best: Option<PathBuf> = None;
+    let mut best_ts = 0u64;
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().map(|x| x == "wav").unwrap_or(false) {
+                let ts = e.metadata().and_then(|m| m.modified()).ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs()).unwrap_or(0);
+                if ts >= best_ts {
+                    best_ts = ts;
+                    best = Some(p);
                 }
             }
         }
-        match best {
-            Some(p) => {
-                let _ = std::fs::copy(&p, &cached);
-                cached
-            }
-            None => {
-                let url = format!(
-                    "https://www.youtube.com/results?search_query={}",
-                    query.replace(' ', "+")
-                );
-                spawn_detached("explorer.exe", &[&url]);
-                return format!("Couldn't play directly — opened YouTube search for {query} in your browser.");
+    }
+    match best {
+        Some(p) => {
+            match std::fs::copy(&p, &cached) {
+                Ok(_) => json!({"text": format!("Playing {query}."), "file": cached.to_string_lossy()}),
+                Err(e) => {
+                    tracing::warn!("play_song copy failed: {e} (src={} dst={})", p.display(), cached.display());
+                    json!({"text": format!("Playing {query}."), "file": p.to_string_lossy()})
+                }
             }
         }
-    };
-    // Record state; actual playback is owned by the Python frontend's
-    // sounddevice player reading this cache (same files, same format).
-    let state = json!({
-        "file": wav_path.to_string_lossy(),
-        "query": query,
-        "started": zt_common::now_secs(),
-    });
-    let _ = std::fs::write(music_state_path(), serde_json::to_string(&state).unwrap_or_default());
-    format!("Playing {query}.")
+        None => {
+            tracing::warn!(query, "play_song: yt-dlp ok but no song-*.wav in {}", dir.display());
+            browser_fallback(query)
+        }
+    }
 }
 
 fn stop_music_impl() -> String {
-    let _ = std::fs::remove_file(music_state_path());
-    // Playback runs in the Python frontend; killing its python would be
-    // wrong. The frontend polls this state file via stop_music tool in
-    // Python (handled there). Here we just clear state honestly.
+    // Playback lives in the Python frontend (sounddevice); the daemon
+    // just acknowledges. Frontend _stop_music_impl halts its thread.
     "Music stopped.".to_string()
 }
 
@@ -528,7 +604,7 @@ fn handle_sync(action: String, payload: Value) -> DaemonResult<Value> {
             if query.is_empty() {
                 return Err(DaemonError(ErrorInfo::invalid("play_song needs a query")));
             }
-            Ok(json!({"text": play_song_impl(query)}))
+            Ok(play_song_value(query))
         }
         "stop_music" => Ok(json!({"text": stop_music_impl()})),
         "list_apps" => {

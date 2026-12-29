@@ -783,12 +783,47 @@ def _stop_music_impl() -> str:
 
 
 def _play_song_via_daemon(query: str) -> str | ToolResult:
+    """Rust daemon downloads the WAV; Python owns the speakers.
+
+    Rust returns {"text": ..., "file": "<wav>"} on download success
+    (playback happens here via sounddevice, same as _play_song_impl),
+    or {"text": "Couldn't play directly — opened YouTube search..."}
+    when yt-dlp is unavailable. Transport down -> full Python path."""
     try:
-        return get_default_client().call("sys_control", "play_song", {"query": query})["text"]
+        result = get_default_client().call("sys_control", "play_song", {"query": query})
     except DaemonError as exc:
         if exc.info.code == "transport_error":
             return _play_song_impl(query)
         return _daemon_failed(exc)
+    wav = result.get("file") if isinstance(result, dict) else None
+    if wav and Path(wav).is_file():
+        return _play_wav_file(Path(wav), query)
+    text = result.get("text", "") if isinstance(result, dict) else ""
+    return text or _play_song_impl(query)
+
+
+def _play_wav_file(path: Path, query: str) -> str:
+    """Play a downloaded WAV via sounddevice (shared with _play_song_impl)."""
+    global _music_thread
+    _halt_music()
+    try:
+        import numpy as np
+
+        wf = wave.open(str(path), "rb")
+        rate = wf.getframerate()
+        nchannels = wf.getnchannels()
+        frames = wf.readframes(wf.getnframes())
+        wf.close()
+        samples = np.frombuffer(frames, dtype=np.int16).astype("float32") / 32768.0
+        if nchannels > 1:
+            samples = samples.reshape(-1, nchannels).mean(axis=1)
+    except Exception:
+        return f"FAILED: downloaded audio could not be decoded for {query}."
+    _music_stop.clear()
+    _music_thread = threading.Thread(
+        target=_play_music_samples, args=(samples, rate), daemon=True)
+    _music_thread.start()
+    return f"Playing {query}."
 
 
 def _stop_music_via_daemon() -> str | ToolResult:

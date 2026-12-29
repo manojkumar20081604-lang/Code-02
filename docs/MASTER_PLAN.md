@@ -118,6 +118,21 @@ Vision hook: screenshot→model description when a vision model is
 configured (none downloaded by default; user's future model may serve).
 Lockdown protocol (video): sleep + camera snapshot → Telegram alert.
 
+### Phase 6.5 — Presence: clap-to-wake + startup auto-launch (from video review 2026-12-29)
+Borrowed from Mr. Likely Gaming's JARVIS build (clap trigger + Startup
+folder .bat) and Ale Stone's local-first JARVIS-Demo framing:
+- **Clap-to-wake**: background double-clap detector (sounddevice +
+  envelope transient detection, debounce/guard) → launches HUD if
+  closed, or arms listening if open. Runs only when enabled
+  (`CODE02_CLAP_WAKE=true`); false-positive guarded (min peak,
+  inter-clap window, cooldown).
+- **Startup auto-launch**: `tools/install-autostart.ps1` plants a
+  Startup-folder shortcut to `tools/launch-02.vbs` (engines-up check
+  included), uninstall via `-Remove`. Mirrors the video's .bat but
+  reuses our proven launcher.
+**RE sources:** Mr. Likely Gaming JARVIS-1121 tutorial (clap_start.py
+pattern, shell:startup .bat); Ale Stone JARVIS-Demo (local privacy).
+
 ### Phase 7 — Skills, crystallization, companions, plugins
 - **Skills as tools, dual format** (OpenJarvis): TOML step pipelines +
   `SKILL.md` frontmatter, catalog tool, signature/injection scan
@@ -202,6 +217,7 @@ LLM model: none downloaded — user's own Qwen3.5-9B Fable GGUF later
 via `Modelfile.example` → `CODE02_OLLAMA_MODEL`.
 
 ## Status
-- Phase 1 ✅ · Phase 2 ✅ · Phase 3 next (IPC protocol first — it
-  de-risks everything after it) · Phases 4–7 ⬜
-- Tests: 47 passing. Arena: 6/6.
+- Phase 1 ✅ · Phase 2 ✅ · Phase 3 ✅ · Phase 4 ✅ (Qdrant) ·
+  Phase 5 ✅ (routines + digest) · Phase 6 ✅ (Rust daemons) ·
+  Phase 6.5 ⏳ (clap-to-wake + autostart) · Phase 7 ⬜
+- Tests: 126 passing. Arena: 6/6.

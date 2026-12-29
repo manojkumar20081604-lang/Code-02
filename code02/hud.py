@@ -339,6 +339,7 @@ class HudWindow(QMainWindow):
     voice_state = Signal(str)
     voice_log = Signal(str)
     voice_partial = Signal(str)  # live captions while speaking
+    clap_wake = Signal()  # double-clap detected (Phase 6.5)
 
     def __init__(self, agent, voice: VoiceEngine | None = None) -> None:
         super().__init__()
@@ -391,6 +392,7 @@ class HudWindow(QMainWindow):
         self.voice_state.connect(self._set_state)
         self.voice_log.connect(self._append_log)
         self.voice_partial.connect(self._on_voice_partial)
+        self.clap_wake.connect(self._on_clap_wake)
         self._build_ui()
         threading.Thread(target=self._warm_app_index, daemon=True).start()
         self._clock_timer = QTimer(self)
@@ -940,9 +942,11 @@ class HudWindow(QMainWindow):
         # enqueue here when nothing streamed (fast paths / typed path).
         if self._turn_from_voice and self._last_reply:
             if not self._streamed_texts:
+                from .providers import strip_tool_markup
                 from .voice import chunk_sentences
 
-                text = re.sub(r"^(done|unverified|failed|ask|started):\s*", "", self._last_reply)
+                text = strip_tool_markup(self._last_reply)
+                text = re.sub(r"^(done|unverified|failed|ask|started):\s*", "", text)
                 text = text.replace("Tool result:", "").strip()
                 for chunk in chunk_sentences(text):
                     self._enqueue_speech(chunk)
@@ -957,9 +961,17 @@ class HudWindow(QMainWindow):
 
     def _enqueue_speech(self, text: str) -> None:
         """Thread-safe: queue one spoken chunk (called from orchestrator
-        worker thread during streaming, and from GUI on turn done)."""
-        cleaned = re.sub(r"^(done|unverified|failed|ask|started):\s*", "", text).strip()
-        if not cleaned:
+        worker thread during streaming, and from GUI on turn done).
+
+        FINAL speech guard: markup is stripped here no matter which
+        path produced the text — streamed, fast-path, or turn-done
+        fallback (the 21:19 leak bypassed the stream filter via
+        `_last_reply`). Markup-only chunks are dropped, never spoken."""
+        from .providers import strip_tool_markup
+
+        cleaned = strip_tool_markup(text or "")
+        cleaned = re.sub(r"^(done|unverified|failed|ask|started):\s*", "", cleaned).strip()
+        if not cleaned or not any(c.isalnum() for c in cleaned):
             return
         try:  # her voice takes priority over background music
             from .tools import _halt_music
@@ -1322,6 +1334,49 @@ class HudWindow(QMainWindow):
             self._append_log(f"[upload] {source.name} -> workspace/{source.name}")
         event.acceptProposedAction()
 
+    # -- Phase 6.5 clap-to-wake ----------------------------------------------
+    def _start_clap_listener(self) -> None:
+        """Double-clap anywhere -> wake 02 (video-inspired presence).
+
+        Listener thread emits `clap_wake`; the slot brings the window
+        forward and arms always-listen so you can just talk next.
+        Best-effort: mic errors never break the HUD."""
+        try:
+            from .clap_wake import ClapListener, clap_enabled
+
+            if not clap_enabled():
+                self._append_log("[clap] wake disabled (CODE02_CLAP_WAKE=false)")
+                return
+            self._clap_listener = ClapListener(
+                on_wake=lambda: self.clap_wake.emit(),
+                device=self.voice._effective_mic_device())
+            if self._clap_listener.start():
+                self._append_log("[clap] double-clap wake armed — clap twice anytime")
+            else:
+                self._append_log("[clap] wake not started (disabled or no mic)")
+        except Exception as exc:  # noqa: BLE001
+            self._append_log(f"[clap] skipped ({exc})")
+
+    def _on_clap_wake(self) -> None:
+        self.voice.debug("clap wake detected")
+        self._append_log("[clap] wake!")
+        try:
+            self.show()
+            self.raise_()
+            self.activateWindow()
+        except Exception:
+            pass
+        # Interrupt current speech/turn, then arm always-listen so the
+        # next thing the user says is their command.
+        if self._busy or self._speaking.is_set():
+            self.agent.cancel_event.set()
+            self._drain_speech()
+        always_on = (getattr(self, "_always_thread", None) is not None
+                     and self._always_thread.is_alive())
+        if not always_on:
+            self._toggle_always_listen()
+        self._set_caption("Yes, my lord. I am listening.")
+
     # -- Phase 5 routines ---------------------------------------------------
     def _start_scheduler(self) -> None:
         """Fire due routines through the orchestrator; speak replies.
@@ -1362,6 +1417,12 @@ class HudWindow(QMainWindow):
                 sched.stop()
             except Exception:
                 pass
+        clap = getattr(self, "_clap_listener", None)
+        if clap is not None:
+            try:
+                clap.stop()
+            except Exception:
+                pass
         app = QApplication.instance()
         if app is not None:
             app.removeEventFilter(self)
@@ -1381,4 +1442,5 @@ def run_hud(agent) -> None:
     window = HudWindow(agent)
     window.show()
     window._start_scheduler()
+    window._start_clap_listener()
     app.exec()
