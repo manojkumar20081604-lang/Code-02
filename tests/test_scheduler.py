@@ -127,6 +127,22 @@ def test_digest_honest_without_data(tmp_path):
     assert "No headlines" in text
 
 
+def test_monthly_and_idle_kinds():
+    now = datetime(2026, 12, 22, 10, 0)
+    nxt = compute_next("monthly", "15th at 09:00", now=now)
+    assert datetime.fromtimestamp(nxt) == datetime(2027, 1, 15, 9, 0)
+    nxt2 = compute_next("monthly", "25th at 09:00", now=now)
+    assert datetime.fromtimestamp(nxt2) == datetime(2026, 12, 25, 9, 0)
+    assert compute_next("idle", None, now=now, interval_seconds=1800) - now.timestamp() == 1800
+
+
+def test_parse_monthly_and_idle_commands():
+    m = parse_routine_command("every month on the 15th at 09:00 pay the bill")
+    assert m is not None and m["kind"] == "monthly", m
+    i = parse_routine_command("when i am idle for 30 minutes remind me to stretch")
+    assert i is not None and i["kind"] == "idle", i
+
+
 def test_digest_with_notes_and_headlines(tmp_path):
     from code02.memory import Memory
 

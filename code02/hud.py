@@ -1293,6 +1293,22 @@ class HudWindow(QMainWindow):
         self._voice_mode = False
         self._mic_mini.setText("MIC\n—")
 
+    def _maybe_offer_suggestion(self) -> None:
+        """Phase 5 proactive: at most one habit suggestion per idle
+        moment, deduped daily in memory. Never while busy/speaking."""
+        if getattr(self, "_pending_suggestion", None) is not None:
+            return
+        if self._busy or self._speaking.is_set():
+            return
+        try:
+            from .proactive import maybe_suggest
+
+            sug = maybe_suggest(self.agent.memory)
+            if sug is not None:
+                self._pending_suggestion = sug
+        except Exception:
+            self._pending_suggestion = None
+
     def _turn_active(self) -> bool:
         """Busy / speaking / speech queued / synthesis in flight.
         The consumer clears _speaking right after play_samples returns,
@@ -1312,6 +1328,18 @@ class HudWindow(QMainWindow):
                     time.sleep(0.2)
                 if stop.is_set() or self._closed.is_set():
                     break
+                # Proactive check BEFORE listening: offering a habit
+                # suggestion costs no mic time when none applies.
+                self._maybe_offer_suggestion()
+                if getattr(self, "_pending_suggestion", None) is not None:
+                    # Speak the offer, then go straight to listening for
+                    # the yes/no (the loop below handles the reply).
+                    for _chunk in [self._pending_suggestion.text]:
+                        self._enqueue_speech(_chunk)
+                    while not stop.is_set() and not self._closed.is_set() and self._turn_active():
+                        time.sleep(0.2)
+                    if not stop.is_set() and not self._closed.is_set():
+                        time.sleep(0.4)
                 self._speaking_at_listen_start = self._speaking.is_set()
                 text = self.voice.listen_once(
                     require_wake=False, stop_event=stop,
@@ -1325,6 +1353,24 @@ class HudWindow(QMainWindow):
                     if is_too_short_fragment(text):
                         self.voice_log.emit(f"[ear] dropped short fragment: {text!r}")
                         self.voice.debug(f"dropped short fragment: {text!r}")
+                        continue
+                    # Proactive suggestion pending: this utterance is the
+                    # yes/no answer, never a new command.
+                    pending_sug = getattr(self, "_pending_suggestion", None)
+                    if pending_sug is not None:
+                        from .proactive import interpret_yes_no
+
+                        verdict = interpret_yes_no(text)
+                        self._pending_suggestion = None
+                        if verdict is True and pending_sug.action:
+                            self.voice_heard.emit(pending_sug.action)
+                        elif verdict is False:
+                            self.voice_log.emit("[proactive] declined")
+                        else:
+                            # Unclear reply: treat as a normal command.
+                            self.voice_heard.emit(text.strip())
+                        while not stop.is_set() and not self._closed.is_set() and self._turn_active():
+                            time.sleep(0.2)
                         continue
                     # Sequential: mic stays closed until her turn + speech
                     # fully end (+ settle so her echo tail can't re-trigger).

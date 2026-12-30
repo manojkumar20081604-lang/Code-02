@@ -59,6 +59,16 @@ class Memory:
                 CREATE TABLE IF NOT EXISTS routine_runs (
                     id INTEGER PRIMARY KEY, routine_id INTEGER, ts REAL,
                     status TEXT, detail TEXT);
+                CREATE TABLE IF NOT EXISTS proactive_log (
+                    id INTEGER PRIMARY KEY, rule TEXT, ts REAL,
+                    suggestion TEXT, accepted INTEGER);
+                CREATE TABLE IF NOT EXISTS failure_memory (
+                    id INTEGER PRIMARY KEY, tool TEXT, args TEXT, error TEXT,
+                    ts REAL, reviewed INTEGER DEFAULT 0);
+                CREATE TABLE IF NOT EXISTS macros (
+                    id INTEGER PRIMARY KEY, name TEXT UNIQUE, steps TEXT,
+                    uses INTEGER DEFAULT 0, successes INTEGER DEFAULT 0,
+                    failures INTEGER DEFAULT 0, created REAL);
                 """
             )
 
@@ -271,3 +281,135 @@ class Memory:
                 "INSERT INTO routine_runs(routine_id, ts, status, detail) VALUES (?,?,?,?)",
                 (routine_id, time.time(), status, detail[:1000]),
             )
+
+    # -- activity / proactive (Phase 5) --------------------------------------
+    def last_activity_ts(self) -> float | None:
+        with self._db() as conn:
+            row = conn.execute("SELECT MAX(ts) AS t FROM messages").fetchone()
+        return row["t"] if row and row["t"] is not None else None
+
+    def log_proactive(self, rule: str, suggestion: str, accepted: bool | None = None) -> int:
+        with self._lock, self._db() as conn:
+            cur = conn.execute(
+                "INSERT INTO proactive_log(rule, ts, suggestion, accepted) VALUES (?,?,?,?)",
+                (rule, time.time(), suggestion[:500], None if accepted is None else (1 if accepted else 0)),
+            )
+            return int(cur.lastrowid)
+
+    def proactive_suggested_today(self, rule: str) -> bool:
+        import datetime as _dt
+
+        start = _dt.datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+        with self._db() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS n FROM proactive_log WHERE rule=? AND ts>=?",
+                (rule, start)).fetchone()
+        return bool(row and row["n"] > 0)
+
+    def tool_frequency(self, days: int = 7) -> dict[str, int]:
+        """Tool call counts (actions table) — frequency-based suggestions."""
+        cutoff = time.time() - days * 86400
+        with self._db() as conn:
+            rows = conn.execute(
+                "SELECT tool, COUNT(*) AS n FROM actions WHERE ts>=? GROUP BY tool",
+                (cutoff,)).fetchall()
+        return {r["tool"]: int(r["n"]) for r in rows}
+
+    def favorite_open_target(self) -> str | None:
+        """Most frequently opened app name (for habit suggestions)."""
+        import re as _re
+
+        with self._db() as conn:
+            rows = conn.execute(
+                "SELECT arguments FROM actions WHERE tool='open_app' ORDER BY id DESC LIMIT 200"
+            ).fetchall()
+        counts: dict[str, int] = {}
+        for r in rows:
+            try:
+                name = (json.loads(r["arguments"] or "{}") or {}).get("name", "")
+            except Exception:
+                continue
+            key = _re.sub(r"\s+", " ", str(name).strip().lower())
+            if key:
+                counts[key] = counts.get(key, 0) + 1
+        if not counts:
+            return None
+        return max(counts.items(), key=lambda kv: kv[1])[0]
+
+    def hour_tool_frequency(self) -> dict[tuple[int, str], int]:
+        """(hour24, tool) -> count, for 'you usually open X around now'.
+
+        ts is REAL epoch seconds — must use datetime(ts,'unixepoch',...)
+        (bare strftime on a REAL treats it as a Julian day: wrong hour)."""
+        with self._db() as conn:
+            rows = conn.execute(
+                "SELECT CAST(strftime('%H', datetime(ts, 'unixepoch', 'localtime')) AS INTEGER) AS h, "
+                "tool, COUNT(*) AS n FROM actions GROUP BY h, tool").fetchall()
+        return {(int(r["h"]), r["tool"]): int(r["n"]) for r in rows}
+
+    # -- failure memory (Phase 7) ----------------------------------------------
+    def log_failure(self, tool: str, args: str, error: str) -> None:
+        with self._lock, self._db() as conn:
+            conn.execute(
+                "INSERT INTO failure_memory(tool, args, error, ts) VALUES (?,?,?,?)",
+                (tool, args[:500], error[:1000], time.time()),
+            )
+
+    def recent_failures(self, tool: str | None = None, limit: int = 5) -> list[dict]:
+        sql = "SELECT * FROM failure_memory"
+        args: tuple = ()
+        if tool:
+            sql += " WHERE tool=?"
+            args = (tool,)
+        sql += " ORDER BY id DESC LIMIT ?"
+        with self._db() as conn:
+            rows = conn.execute(sql, (*args, limit)).fetchall()
+        return [dict(r) for r in rows]
+
+    def mark_failures_reviewed(self, ids: list[int]) -> None:
+        if not ids:
+            return
+        with self._lock, self._db() as conn:
+            conn.executemany("UPDATE failure_memory SET reviewed=1 WHERE id=?",
+                             [(i,) for i in ids])
+
+    # -- macros (Phase 7 record/replay) -----------------------------------------
+    def save_macro(self, name: str, steps: list) -> int:
+        with self._lock, self._db() as conn:
+            cur = conn.execute(
+                "INSERT INTO macros(name, steps, created) VALUES (?,?,?) "
+                "ON CONFLICT(name) DO UPDATE SET steps=excluded.steps",
+                (name.strip().lower(), json.dumps(steps), time.time()),
+            )
+            return int(cur.lastrowid)
+
+    def get_macro(self, name: str) -> dict | None:
+        with self._db() as conn:
+            row = conn.execute(
+                "SELECT * FROM macros WHERE name=?", (name.strip().lower(),)).fetchone()
+        if not row:
+            return None
+        out = dict(row)
+        try:
+            out["steps_list"] = json.loads(out.get("steps") or "[]")
+        except Exception:
+            out["steps_list"] = []
+        return out
+
+    def list_macros(self) -> list[dict]:
+        with self._db() as conn:
+            rows = conn.execute("SELECT id, name, uses, successes, failures FROM macros ORDER BY name").fetchall()
+        return [dict(r) for r in rows]
+
+    def record_macro_use(self, name: str, success: bool) -> None:
+        col = "successes" if success else "failures"
+        with self._lock, self._db() as conn:
+            conn.execute(
+                f"UPDATE macros SET uses=uses+1, {col}={col}+1 WHERE name=?",
+                (name.strip().lower(),),
+            )
+
+    def delete_macro(self, name: str) -> bool:
+        with self._lock, self._db() as conn:
+            cur = conn.execute("DELETE FROM macros WHERE name=?", (name.strip().lower(),))
+            return cur.rowcount > 0

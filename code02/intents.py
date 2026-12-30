@@ -261,6 +261,26 @@ def _open_phrase(low: str) -> tuple[str | None, str | None]:
     return None, None
 
 
+def split_multi_command(text: str) -> list[str]:
+    """Split 'open X and then play Y, then tell me the time' into
+    ordered sub-commands (DEWARAJ/Avinash multi-command pattern).
+
+    Only splits on explicit sequence markers (and then / then / after
+    that / followed by / and play) — ordinary 'and' inside titles is
+    untouched. Returns [text] when no split applies."""
+    low = (text or "").strip()
+    if not low:
+        return []
+    parts = re.split(r"\s+(?:and\s+then|then|after\s+that|followed\s+by)\s+", low, flags=re.I)
+    if len(parts) == 1:
+        # 'open youtube and play songs' pattern
+        m = re.search(r"^(.+?)\s+and\s+(play\s+.+)$", low, flags=re.I)
+        if m:
+            return [m.group(1).strip(), m.group(2).strip()]
+        return [low]
+    return [p.strip(" ,") for p in parts if p.strip(" ,")]
+
+
 def classify_intent(text: str) -> Intent:
     """Map a transcript to a deterministic intent. Pure & total:
     unknown/conversational input -> Intent(kind='chat')."""

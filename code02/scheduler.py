@@ -5,7 +5,9 @@ restarts. Kinds:
   once     — fire once at run_at ("2026-12-28 07:00" or "in 30 minutes")
   daily    — every day at run_at time-of-day ("07:00")
   weekly   — every week on run_at ("mon 07:00" / "monday 07:00")
+  monthly  — every month on day N at HH:MM ("1st at 09:00", "monthly on the 15th at 09:00")
   interval — every N minutes/hours from now ("every 30 minutes")
+  idle     — fire when the user has been idle N minutes ("when i am idle for 30 minutes ...")
 
 Quiet hours (default 23:00–07:00): due routines defer to the end of
 quiet hours (grace window) instead of firing at night and waking you.
@@ -20,7 +22,7 @@ import threading
 import time
 from datetime import datetime, timedelta
 
-_KINDS = ("once", "daily", "weekly", "interval")
+_KINDS = ("once", "daily", "weekly", "monthly", "interval", "idle")
 _WEEKDAYS = {"mon": 0, "monday": 0, "tue": 1, "tuesday": 1, "wed": 2,
              "wednesday": 2, "thu": 3, "thursday": 3, "fri": 4, "friday": 4,
              "sat": 5, "saturday": 5, "sun": 6, "sunday": 6}
@@ -49,6 +51,31 @@ def compute_next(kind: str, run_at: str | None, *, now: datetime | None = None,
         if secs <= 0:
             raise ValueError("interval needs seconds > 0")
         return now.timestamp() + secs
+    if kind == "idle":
+        secs = float(interval_seconds or 0)
+        if secs <= 0:
+            raise ValueError("idle needs idle_seconds > 0")
+        return now.timestamp() + secs
+    if kind == "monthly":
+        # run_at: "15th at 09:00" / "1st 09:00" / "monthly on the 15th at 09:00" / "15 09:00"
+        text = (run_at or "").lower()
+        m_day = re.search(r"(\d{1,2})(?:st|nd|rd|th)?\b", text)
+        if not m_day:
+            raise ValueError(f"monthly needs a day-of-month in {run_at!r}")
+        day = int(m_day.group(1))
+        if not (1 <= day <= 31):
+            raise ValueError(f"day-of-month out of range: {day}")
+        h, mi = _parse_hm(run_at or "")
+        cand = now.replace(day=min(day, 28), hour=h, minute=mi, second=0, microsecond=0)
+        if cand <= now:
+            # next month, same day (clamped to month length)
+            import calendar as _cal
+
+            y, mo = (now.year + (now.month // 12), 1) if now.month == 12 else (now.year, now.month + 1)
+            last = _cal.monthrange(y, mo)[1]
+            cand = now.replace(year=y, month=mo, day=min(day, last),
+                               hour=h, minute=mi, second=0, microsecond=0)
+        return cand.timestamp()
     if kind == "daily":
         h, mi = _parse_hm(run_at or "")
         cand = now.replace(hour=h, minute=mi, second=0, microsecond=0)
@@ -125,6 +152,18 @@ def parse_interval_seconds(text: str) -> float:
     return float(n * (3600 if unit.startswith("h") else 60 if unit.startswith("min") else 1))
 
 
+def parse_idle_seconds(text: str) -> float:
+    """'idle for 30 minutes' / 'when i am idle 30 minutes' -> seconds."""
+    m = re.search(r"idle\s+(?:for\s+)?(\d+)\s*(minute|min|hour)s?\b", text or "", re.I)
+    if not m:
+        m = re.search(r"idle\s+(\d+)\s*(minute|min|hour)s?\b", text or "", re.I)
+    if not m:
+        raise ValueError(f"no idle duration in {text!r}")
+    n = int(m.group(1))
+    unit = m.group(2).lower()
+    return float(n * (3600 if unit.startswith("h") else 60))
+
+
 class RoutineScheduler:
     """Background thread: fires due routines via a callback.
 
@@ -162,11 +201,31 @@ class RoutineScheduler:
             except Exception:
                 pass  # scheduler must never die silently in the app loop
 
+    def _is_idle_now(self, routine: dict, now_ts: float) -> bool:
+        """Idle routines fire only when the user has been inactive
+        (no messages in any session) for the requested duration."""
+        try:
+            secs = parse_idle_seconds(routine.get("run_at") or routine.get("prompt") or "")
+        except Exception:
+            return True  # unparseable: don't block forever
+        try:
+            last = self.memory.last_activity_ts()
+        except Exception:
+            return False
+        if last is None:
+            return True  # never active — idle already
+        return (now_ts - last) >= secs
+
     def tick_once(self) -> list[dict]:
         """Fire every due routine once; returns fired rows."""
         fired = []
         now_ts = time.time()
         for routine in self.memory.due_routines(now_ts):
+            # Idle routines: due only when actually idle; else re-check soon.
+            if (routine.get("kind") or "").lower() == "idle" \
+                    and not self._is_idle_now(routine, now_ts):
+                self.memory.set_routine_next(int(routine["id"]), now_ts + 30)
+                continue
             # Quiet-hours deferral: reschedule to 07:00, don't fire.
             deferred = defer_out_of_quiet(float(routine["next_run"]))
             if deferred > now_ts:
@@ -190,11 +249,16 @@ class RoutineScheduler:
         try:
             if kind == "once":
                 self.memory.set_routine_next(rid, None, enabled=False)
-            elif kind in ("daily", "weekly"):
+            elif kind in ("daily", "weekly", "monthly"):
                 nxt = compute_next(kind, routine.get("run_at"))
                 self.memory.set_routine_next(rid, defer_out_of_quiet(nxt) if nxt else None)
             elif kind == "interval":
                 secs = parse_interval_seconds(routine.get("run_at") or routine.get("prompt") or "")
+                self.memory.set_routine_next(rid, time.time() + secs)
+            elif kind == "idle":
+                # Re-arm: next_run = when idle window would elapse;
+                # tick_once re-checks actual idleness before firing.
+                secs = parse_idle_seconds(routine.get("run_at") or routine.get("prompt") or "")
                 self.memory.set_routine_next(rid, time.time() + secs)
         except Exception:
             self.memory.set_routine_next(rid, None, enabled=False)
@@ -270,6 +334,26 @@ def parse_routine_command(text: str) -> dict | None:
       'in 10 minutes remind me about the call'
     """
     low = (text or "").lower().strip()
+    # idle: 'when i am idle for 30 minutes ...' / 'idle for 30 minutes ...'
+    if re.search(r"\bidle\b", low) and re.search(r"\d+\s*(minute|min|hour)", low):
+        try:
+            secs = parse_idle_seconds(low)
+        except ValueError:
+            return None
+        prompt = re.sub(r".*?\bidle\s+(?:for\s+)?\d+\s*(?:minutes?|mins?|hours?|hrs?)\b[, ]*",
+                        "", low).strip()
+        prompt = re.sub(r"^(?:when\s+i\s+am\s+|when\s+you\s+see\s+me\s+|remind me\s+)", "", prompt).strip()
+        return {"kind": "idle", "run_at": f"idle for {int(secs // 60)} minutes",
+                "prompt": prompt or "check in with me"}
+    # monthly: 'every month on the 15th at 09:00 ...' / 'monthly on the 1st ...'
+    m_month_day = re.search(r"\b(\d{1,2})(?:st|nd|rd|th)\b", low)
+    time_m0 = re.search(r"\b(\d{1,2}:\d{2})\b", low)
+    if re.search(r"\bmonthly\b|\bevery\s+month\b", low) and m_month_day and time_m0:
+        prompt = re.sub(r".*?\b\d{1,2}:\d{2}\b[, ]*", "", low).strip()
+        prompt = re.sub(r"\bmonthly\b|\bevery\s+month\b", "", prompt).strip(" ,")
+        prompt = re.sub(r"\bon\s+the\s+\d+(?:st|nd|rd|th)\b", "", prompt).strip(" ,")
+        return {"kind": "monthly", "run_at": f"{m_month_day.group(1)}th at {time_m0.group(1)}",
+                "prompt": prompt or low}
     # interval
     if re.search(r"\bevery\s+\d+\s*(minute|min|hour|second)", low):
         try:

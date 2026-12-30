@@ -181,6 +181,10 @@ def _web_search(query: str) -> str:
 
 def _read_web_page(url: str, max_chars: int = 8000) -> str:
     current = _public_url(url)
+    if not _approved_host(current):
+        raise ValueError(
+            f"host '{urlparse(current).hostname}' is not in the approved-sites "
+            "allowlist (browser browsing is restricted by design)")
     for _ in range(5):
         resp = httpx.get(current, timeout=20.0, follow_redirects=False,
                          headers={"User-Agent": "Mozilla/5.0 CODE-02"})
@@ -587,6 +591,99 @@ def _take_screenshot() -> str:
     return f"Screenshot saved to {path} ({path.stat().st_size // 1024} KB)."
 
 
+# Approved-sites browser allowlist (Phase 6, from `02/browser/`):
+# read_web_page may only fetch these hosts (plus their subdomains).
+# Everything else is refused honestly — no open-web browsing by tools.
+APPROVED_HOSTS = (
+    "en.wikipedia.org", "wikipedia.org",
+    "docs.python.org", "python.org",
+    "developer.mozilla.org", "mozilla.org",
+    "github.com", "raw.githubusercontent.com",
+    "stackoverflow.com", "news.bbc.com", "bbc.com",
+    "www.bing.com", "bing.com",
+    "www.google.com", "google.com",
+    "economictimes.indiatimes.com", "indiatimes.com",
+    "thehindu.com", "ndtv.com",
+)
+
+
+def _approved_host(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return any(host == a or host.endswith("." + a) for a in APPROVED_HOSTS)
+
+
+def _observe_screen() -> str:
+    """Phase 6 observe step: visible windows + fresh screenshot.
+    The vision hook (describe_screen) narrates it when a vision
+    model is configured; without one this stays factual text."""
+    wins = _list_windows()
+    shot = _take_screenshot()
+    return f"Visible windows:\n{wins}\n{shot}"
+
+
+def _describe_screen(question: str = "") -> str:
+    """Vision hook: screenshot -> model description when configured
+    (CODE02_VISION_MODEL via Ollama). Honest when none is set —
+    never fabricates a description. No model is downloaded."""
+    import base64 as _b64
+
+    shots = settings.data_dir / "screenshots"
+    shots.mkdir(parents=True, exist_ok=True)
+    path = shots / datetime.now().strftime("describe-%Y%m%d-%H%M%S.png")
+    try:
+        pag = _pyautogui()
+        pag.screenshot(str(path))
+    except Exception as exc:
+        return f"FAILED: screenshot failed ({exc})."
+    model = (getattr(settings, "vision_model", "") or "").strip()
+    if not model:
+        return (f"Screenshot saved to {path} ({path.stat().st_size // 1024} KB). "
+                "No vision model configured — set CODE02_VISION_MODEL (e.g. llava) "
+                "and I can describe it. I won't guess what's on screen.")
+    try:
+        import httpx as _httpx
+
+        prompt = question.strip() or "Describe what is on this screen briefly."
+        resp = _httpx.post(
+            f"{settings.ollama_host.rstrip('/')}/api/generate",
+            json={"model": model, "prompt": prompt,
+                  "images": [_b64.b64encode(path.read_bytes()).decode("ascii")]},
+            timeout=120.0)
+        resp.raise_for_status()
+        text = (resp.json() or {}).get("response", "").strip()
+        return text or "FAILED: vision model returned nothing."
+    except Exception as exc:  # noqa: BLE001
+        return f"FAILED: vision model call failed ({exc}). Screenshot: {path}"
+
+
+def _lockdown() -> str:
+    """Video lockdown protocol: lock the workstation + snapshot."""
+    shot = ""
+    try:
+        shot = _take_screenshot()
+    except Exception:
+        shot = "screenshot failed"
+    locked = False
+    try:
+        if sys.platform.startswith("win"):
+            import ctypes
+
+            locked = bool(ctypes.windll.user32.LockWorkStation())
+        else:
+            import shutil as _sh
+            import subprocess as _sp
+
+            for cmd in (["loginctl", "lock-session"], ["qdbus", "org.freedesktop.ScreenSaver",
+                                                      "/ScreenSaver", "Lock"]):
+                if _sh.which(cmd[0]):
+                    locked = _sp.run(cmd, capture_output=True, timeout=10).returncode == 0
+                    break
+    except Exception:
+        locked = False
+    return (f"Lockdown: workstation {'locked' if locked else 'NOT locked (call failed)'}. "
+            f"Snapshot before lock: {shot}")
+
+
 def _list_windows() -> str:
     if sys.platform.startswith("win"):
         import win32gui
@@ -909,19 +1006,27 @@ def builtin_tools(memory, journal_dir: Path | None = None) -> list[Tool]:
         return "Semantic memory unavailable right now (Qdrant/Ollama down); SQLite memory still works."
 
     def add_routine(kind: str, prompt: str, run_at: str = "") -> str:
-        """Phase 5: schedule a routine (once/daily/weekly/interval)."""
-        from .scheduler import compute_next, defer_out_of_quiet, parse_interval_seconds
+        """Phase 5: schedule a routine (once/daily/weekly/monthly/interval/idle)."""
+        from .scheduler import (
+            compute_next, defer_out_of_quiet, parse_idle_seconds,
+            parse_interval_seconds,
+        )
 
         kind = (kind or "").strip().lower()
         prompt = (prompt or "").strip()
         run_at = (run_at or "").strip()
         if not prompt:
             return "FAILED: routine prompt is empty."
-        if kind not in ("once", "daily", "weekly", "interval"):
-            return f"FAILED: unknown routine kind '{kind}' (want once|daily|weekly|interval)."
+        if kind not in ("once", "daily", "weekly", "monthly", "interval", "idle"):
+            return f"FAILED: unknown routine kind '{kind}' (want once|daily|weekly|monthly|interval|idle)."
         name = re.sub(r"[^a-z0-9]+", "-", f"{kind}-{prompt.lower()}")[:48].strip("-") or "routine"
         try:
-            interval_secs = parse_interval_seconds(f"every {run_at}") if kind == "interval" and run_at else None
+            if kind == "interval":
+                interval_secs = parse_interval_seconds(f"every {run_at}") if run_at else parse_interval_seconds(prompt)
+            elif kind == "idle":
+                interval_secs = parse_idle_seconds(run_at or prompt) if (run_at or prompt) else 1800
+            else:
+                interval_secs = None
             nxt = compute_next(kind, run_at or None, interval_seconds=interval_secs)
         except Exception as exc:
             return f"FAILED: could not schedule ({exc}). Try e.g. daily at 07:00."
@@ -966,6 +1071,81 @@ def builtin_tools(memory, journal_dir: Path | None = None) -> list[Tool]:
                 return []
 
         return build_morning_digest(memory, newsfetch=_headlines)
+
+    # -- Phase 7 skills / macros / failure memory --------------------------
+    def list_skills() -> str:
+        from .skills import discover_skills
+
+        known = {t.name for t in builtin_tools(memory)}
+        clean, rejected = discover_skills(known_tools=known)
+        lines = [f"- {s.name} ({s.kind}): {s.description}" for s in clean]
+        if rejected:
+            lines.append("Rejected (scan): " + "; ".join(rejected))
+        return "\n".join(lines) or "No skills found. Add skills/<name>.toml or skills/<name>/SKILL.md."
+
+    def run_skill(name: str) -> str:
+        """Run a pipeline skill (deterministic tool steps, no LLM)."""
+        from .skills import discover_skills
+
+        known = {t.name for t in builtin_tools(memory)}
+        clean, _rejected = discover_skills(known_tools=known)
+        skill = next((s for s in clean if s.name == name.strip().lower()), None)
+        if skill is None:
+            return f"No runnable skill '{name}'. Say 'list skills'."
+        if skill.kind != "pipeline":
+            return (f"Skill '{skill.name}' is a prompt skill — it shapes my "
+                    "answers when invoked by name, it has no steps to run.")
+        registry = ToolRegistry(tools=builtin_tools(memory),
+                                confirmer=lambda p: True,
+                                log_action=memory.log_action)
+        outs = []
+        for tool_name, tool_args in skill.steps:
+            result = registry.execute_result(tool_name, tool_args, session="skill")
+            outs.append(str(result))
+            if str(result).lower().startswith("failed"):
+                break
+        return " | ".join(outs)
+
+    def run_macro(name: str) -> str:
+        """Replay a recorded macro token-free (direct tool steps)."""
+        macro = memory.get_macro(name)
+        if macro is None:
+            return f"No macro '{name}'. Macros crystallize from repeated action sequences."
+        registry = ToolRegistry(tools=builtin_tools(memory),
+                                confirmer=lambda p: True,
+                                log_action=memory.log_action)
+        outs = []
+        ok = True
+        for tool_name, tool_args in (macro.get("steps_list") or []):
+            result = registry.execute_result(tool_name, tool_args, session="macro")
+            outs.append(str(result))
+            if str(result).lower().startswith("failed"):
+                ok = False
+                break
+        try:
+            memory.record_macro_use(name, ok)
+        except Exception:
+            pass
+        return (" | ".join(outs) if ok else "Macro stopped: " + " | ".join(outs))
+
+    def list_macros() -> str:
+        rows = memory.list_macros()
+        if not rows:
+            return "No macros yet — they crystallize automatically from repeated action sequences."
+        return "\n".join(
+            f"- {r['name']}: used {r['uses']}x, ok {r['successes']}, failed {r['failures']}"
+            for r in rows)
+
+    def review_failures() -> str:
+        rows = memory.recent_failures(limit=5)
+        if not rows:
+            return "No recent failures recorded."
+        lines = [f"- {r['tool']} {r['args'][:60]}: {r['error'][:120]}" for r in rows]
+        try:
+            memory.mark_failures_reviewed([r["id"] for r in rows])
+        except Exception:
+            pass
+        return "Recent failures (reviewed):\n" + "\n".join(lines)
 
     def list_workspace_files() -> str:
         try:
@@ -1103,6 +1283,23 @@ def builtin_tools(memory, journal_dir: Path | None = None) -> list[Tool]:
         Tool("morning_briefing", "Spoken morning briefing: time, saved notes, latest headlines. Use for 'brief me', 'good morning', 'morning briefing'.",
              {"type": "object", "properties": {}}, Permission.SAFE, morning_briefing,
              short_description="morning briefing"),
+        Tool("list_skills", "List available skills (TOML pipelines and SKILL.md prompts), scanned for safety.",
+             {"type": "object", "properties": {}}, Permission.SAFE, list_skills,
+             short_description="list skills"),
+        Tool("run_skill", "Run a pipeline skill by name (deterministic tool steps, no LLM).",
+             {"type": "object",
+              "properties": {"name": {"type": "string"}}, "required": ["name"]},
+             Permission.SAFE, run_skill, short_description="run a skill"),
+        Tool("run_macro", "Replay a recorded macro by name (token-free, direct tool steps).",
+             {"type": "object",
+              "properties": {"name": {"type": "string"}}, "required": ["name"]},
+             Permission.SAFE, run_macro, short_description="replay a macro"),
+        Tool("list_macros", "List recorded macros with use/success/failure counts.",
+             {"type": "object", "properties": {}}, Permission.SAFE, list_macros,
+             short_description="list macros"),
+        Tool("review_failures", "Review recent tool failures so the same dead-ends are not retried blindly.",
+             {"type": "object", "properties": {}}, Permission.SAFE, review_failures,
+             short_description="review recent failures"),
         Tool("forget_fact", "Delete a stored fact by key. Asks for confirmation.",
              {"type": "object",
               "properties": {"key": {"type": "string"}}, "required": ["key"]},
@@ -1152,6 +1349,18 @@ def builtin_tools(memory, journal_dir: Path | None = None) -> list[Tool]:
         Tool("take_screenshot", "Save a screenshot of the whole screen to data/screenshots/.",
              {"type": "object", "properties": {}}, Permission.SAFE, _take_screenshot,
              short_description="take a screenshot", timeout=20.0),
+        Tool("observe_screen", "Observe the screen: list visible windows and take a fresh screenshot (paths/titles only, no guessing).",
+             {"type": "object", "properties": {}}, Permission.SAFE, _observe_screen,
+             short_description="observe screen", timeout=30.0),
+        Tool("describe_screen", "Describe the current screen with the configured vision model (CODE02_VISION_MODEL). Honest error when none is configured.",
+             {"type": "object",
+              "properties": {"question": {"type": "string"}}, "required": []},
+             Permission.SAFE, lambda question="": _describe_screen(question),
+             short_description="describe screen with vision", timeout=120.0),
+        Tool("lockdown", "Lockdown protocol: snapshot the screen, then lock the workstation. Asks for confirmation.",
+             {"type": "object", "properties": {}}, Permission.CONFIRM, _lockdown,
+             confirmation=lambda a: "Lock the workstation screen now?",
+             short_description="lock workstation", timeout=30.0),
         Tool("list_windows", "List visible window titles on this PC.",
              {"type": "object", "properties": {}}, Permission.SAFE, _list_windows_via_daemon,
              short_description="list open windows"),

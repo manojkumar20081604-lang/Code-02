@@ -54,6 +54,9 @@ class Settings:
     semantic_memory: bool = field(
         default_factory=lambda: _env("CODE02_SEMANTIC_MEMORY", "true").lower()
         not in ("false", "0", "no"))
+    # Phase 6 vision hook: Ollama vision model name (empty = disabled,
+    # describe_screen stays honest instead of guessing). No download.
+    vision_model: str = field(default_factory=lambda: _env("CODE02_VISION_MODEL", ""))
     # paths (created on demand, gitignored)
     data_dir: Path = field(default_factory=lambda: ROOT / "data")
     workspace_dir: Path = field(default_factory=lambda: ROOT / "workspace")

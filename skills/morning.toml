@@ -1,0 +1,10 @@
+name = "morning"
+description = "Time now, then the morning briefing"
+
+[[steps]]
+tool = "get_current_time"
+args = {}
+
+[[steps]]
+tool = "morning_briefing"
+args = {}

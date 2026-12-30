@@ -285,6 +285,13 @@ class Orchestrator:
         self._lock = threading.Lock()
         self.cancel_event = threading.Event()
         self.on_sentence: Callable[[str], None] | None = None  # streaming TTS hook
+        # Phase 7 macro crystallization (best-effort; see skills.py).
+        try:
+            from .skills import MacroRecorder
+
+            self._macro_recorder = MacroRecorder(memory)
+        except Exception:
+            self._macro_recorder = None
 
     # -- events ---------------------------------------------------------
     def _state(self, state: str) -> None:
@@ -306,9 +313,14 @@ class Orchestrator:
         user_msg_id = memory.add_message(session, "user", user_text)
         self._log(f"You: {user_text}")
 
-        # Deterministic intent routing FIRST (OpenJarvis pattern):
+        # Multi-command sequencing FIRST ("open X and then play Y,
+        # then tell me the time"): split, execute each deterministic
+        # part in order, report honestly per step.
+        reply = self._multi_command_path(user_text, session, my_epoch)
+        # Deterministic intent routing (OpenJarvis pattern):
         # open/play/close/stop/brief/routine never reach the LLM.
-        reply = self._intent_path(user_text, session, my_epoch)
+        if reply is None:
+            reply = self._intent_path(user_text, session, my_epoch)
         if reply is None:
             reply = self._fast_path(user_text, session, my_epoch)
         if reply is None:
@@ -398,6 +410,43 @@ class Orchestrator:
         return f"\n\nRelevant long-term memories (semantic recall):\n{lines}" if lines else ""
 
     # -- deterministic intent routing (OpenJarvis pattern) -----------------
+    def _multi_command_path(self, user_text: str, session: str, epoch: int) -> str | None:
+        """'open youtube and then play tamil songs, then tell me the time'.
+
+        Splits on sequence markers, classifies each part independently,
+        executes deterministic parts in order. Conversational parts go
+        to the LLM once with full context. Returns None when the text
+        is a single command (normal routing handles it)."""
+        try:
+            from .intents import split_multi_command
+        except Exception:
+            return None
+        parts = split_multi_command(user_text)
+        if len(parts) < 2:
+            return None
+        results: list[str] = []
+        conversational: list[str] = []
+        for part in parts:
+            if epoch != self._epoch or self.cancel_event.is_set():
+                return ""
+            handled = self._intent_path(part, session, epoch)
+            if handled is None:
+                handled = self._fast_path(part, session, epoch)
+            if handled is None:
+                conversational.append(part)
+            else:
+                results.append(handled.strip())
+        if not results and not conversational:
+            return None
+        if conversational:
+            try:
+                extra = self._llm_loop(" ".join(conversational), session, epoch)
+                if extra:
+                    results.append(extra.strip())
+            except Exception:
+                pass
+        return " ".join(r for r in results if r).strip() or None
+
     def _intent_path(self, user_text: str, session: str, epoch: int) -> str | None:
         """Execute a classified intent directly. None = conversational,
         fall through to fast paths / LLM. Verified launches: open_app
@@ -639,9 +688,22 @@ class Orchestrator:
     def _llm_loop(self, user_text: str, session: str, epoch: int) -> str:
         self._state("THINKING")
         history = self.memory.recent(session, limit=6)
+        # Active prompt skills (invoked by name in the user text).
+        skill_block = ""
+        try:
+            from .skills import discover_skills, skill_prompt_block
+
+            _known = {t.name for t in self.registry.tools}
+            _clean, _rej = discover_skills(known_tools=_known)
+            for _sk in _clean:
+                if _sk.kind == "prompt" and _sk.name.lower() in user_text.lower():
+                    skill_block += skill_prompt_block(_sk)
+        except Exception:
+            skill_block = ""
         system_content = (self.blueprint.system_prompt + "\n\n"
                           + self.memory.facts_prompt_block()
-                          + self._semantic_context(session, user_text))
+                          + self._semantic_context(session, user_text)
+                          + skill_block)
         messages: list[dict] = [
             {"role": "system", "content": system_content},
         ]
@@ -779,6 +841,17 @@ class Orchestrator:
         self.on_event("tool", name)
         result = self.registry.execute_result(name, args, session=session)
         self._log(f"[{name}] {result}")
+        # Phase 7: failure memory + macro observation (best-effort).
+        try:
+            text = str(result)
+            if text.lower().startswith("failed"):
+                self.memory.log_failure(name, str(args)[:300], text[:300])
+            else:
+                recorder = getattr(self, "_macro_recorder", None)
+                if recorder is not None:
+                    recorder.observe(name, dict(args or {}))
+        except Exception:
+            pass
         if epoch != self._epoch:
             return ""
         return str(result)

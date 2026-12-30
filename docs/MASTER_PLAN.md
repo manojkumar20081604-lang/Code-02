@@ -218,6 +218,9 @@ via `Modelfile.example` → `CODE02_OLLAMA_MODEL`.
 
 ## Status
 - Phase 1 ✅ · Phase 2 ✅ · Phase 3 ✅ · Phase 4 ✅ (Qdrant) ·
-  Phase 5 ✅ (routines + digest) · Phase 6 ✅ (Rust daemons) ·
-  Phase 6.5 ⏳ (clap-to-wake + autostart) · Phase 7 ⬜
-- Tests: 126 passing. Arena: 6/6.
+  Phase 5 ✅ (routines + digest + proactive + multi-command) ·
+  Phase 6 ✅ (Rust daemons + screen/vision hooks + lockdown) ·
+  Phase 6.5 ✅ (clap-to-wake + autostart) ·
+  Phase 7 ✅ core (skills, macro replay, failure memory;
+  phone companion = design stub, pairing protocol specified)
+- Tests: 153 passing. Arena: 6/6.
