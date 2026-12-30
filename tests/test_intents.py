@@ -148,6 +148,179 @@ def test_markup_never_reaches_speech_final_guard():
     assert "<" not in cleaned and "tool" not in cleaned.lower(), cleaned
 
 
+def test_tumblr_garble_normalizes_to_tamil():
+    """Live garble 2026-12-29: 'Tumblr songs' (Whisper) must play as
+    Tamil songs, never search/play 'tumblr'."""
+    i = classify_intent("Can you play any Tumblr songs in my Firefox?")
+    assert i.kind in ("play", "open"), i
+    q = (i.query or "") + " " + (i.extras.get("also_play") or "")
+    assert "tamil" in q.lower(), i
+    assert "tumblr" not in q.lower(), i
+
+
+def test_polluted_song_queries_cleaned():
+    """Live 2026-12-29: app names + filler leaked into play queries
+    ('firefox anime songs', 'am songs'). Queries must be clean titles."""
+    cases = {
+        "In my Firefox, open YouTube and play any anime songs.": "anime songs",
+        "I am not hearing any songs.": "songs",
+        "Can you play any songs in my Firefox?": "songs",
+    }
+    for phrase, needle in cases.items():
+        intent = classify_intent(phrase)
+        assert intent.kind in ("play", "open"), (phrase, intent)
+        q = ((intent.query or "") + " " + (intent.extras.get("also_play") or "")).lower()
+        assert needle in q, (phrase, intent)
+        for junk in ("firefox", "youtube", "browser", "am ", "m not"):
+            assert junk not in q, (phrase, intent, junk)
+
+
+def test_capability_and_news_queries_live_phrases():
+    """Live 2026-12-29: 'Can you able to search?' lectured instead of
+    answering; news queries carried whole complaint sentences."""
+    from code02.orchestrator import _web_query
+
+    assert _web_query("latest cyber attack news") == "cyber attack"
+    assert _web_query("Not whether latest cyber security news.") == "cyber security"
+    q = _web_query("Hey, I am not asking what is Sable's agreement. I am asking the news.")
+    assert q is None or len(q.split()) <= 4, q
+    q2 = _web_query("I am asking whether the cybersecurity news, okay.")
+    assert q2 in (None, "cybersecurity"), q2
+    q3 = _web_query("I am asking what is the latest cyber attack, where it has happened.")
+    assert q3 in (None, "cyber attack"), q3
+
+
+def test_search_intents_live_phrases():
+    """Live failures 2026-12-29: 'search for…' split recognition and
+    follow-ups must SEARCH, not play/chat (exact log phrases)."""
+    cases = [
+        ("Can you search for anime songs?", "search", "anime songs"),
+        ("search for latest ai news", "search", "ai news"),
+        ("search on youtube for romantic songs", "search", "romantic songs"),
+        ("find tamil songs on youtube", "search", "tamil songs"),
+        ("google cheap flights to tokyo", "search", "cheap flights to tokyo"),
+    ]
+    for phrase, kind, needle in cases:
+        intent = classify_intent(phrase)
+        assert intent.kind == kind, (phrase, intent)
+        assert needle in (intent.query or ""), (phrase, intent)
+    # Empty search asks for the topic — never falls through to play/chat
+    empty = classify_intent("I opened can you search for")
+    assert empty.kind == "search" and empty.extras.get("needs_topic") is True, empty
+    # Playback complaints are reports, not new play requests
+    assert classify_intent("Actually no song was played.").kind == "chat"
+    assert classify_intent("There is no song playing.").kind == "chat"
+
+
+def test_search_reply_paths(memory, monkeypatch):
+    """_search_reply: youtube opens results URL; web summarizes;
+    empty topic asks once. Network/browser stubbed via _run_tool."""
+    from code02.blueprint import Blueprint
+    from code02.intents import Intent
+    from code02.orchestrator import Orchestrator
+    from code02.providers import ProviderRouter
+    from code02.tools import builtin_tools
+    from code02.tools_registry import ToolRegistry
+    from conftest import mock_settings
+
+    registry = ToolRegistry(tools=builtin_tools(memory), confirmer=lambda p: True,
+                            log_action=memory.log_action)
+    agent = Orchestrator(memory, registry,
+                         ProviderRouter.from_settings(mock_settings()),
+                         Blueprint.default(mock_settings()))
+    calls = []
+
+    def fake_run_tool(name, args, session, epoch, announce=False):
+        calls.append((name, args))
+        if name == "web_search":
+            return ("done: <<<UNTRUSTED>>>\n"
+                    "- Big AI Story Today\n  https://example.com/a\n  desc\n"
+                    "<<<END>>>")
+        return f"done: Opened {args.get('name', '')} in your browser."
+
+    monkeypatch.setattr(agent, "_run_tool", fake_run_tool)
+
+    yt = agent._search_reply(
+        Intent(kind="search", query="romantic songs", extras={"source": "youtube"}), "t", 1)
+    assert "Searching YouTube for romantic songs" in yt, yt
+    assert calls[-1][0] == "open_app"
+    assert "youtube.com/results" in str(calls[-1][1].get("name", "")), calls
+
+    web = agent._search_reply(
+        Intent(kind="search", query="ai news", extras={"source": None}), "t", 1)
+    assert "Big AI Story Today" in web, web
+
+    empty = agent._search_reply(
+        Intent(kind="search", query=None, extras={"needs_topic": True}), "t", 1)
+    assert "What should I search for" in empty, empty
+
+
+def test_capability_strict_and_markup_exits(memory):
+    """Live 2026-12-29: 'I'm developing you, can you hear me properly?'
+    was hijacked by the capability fast-path; vague/steps-exhausted
+    exits returned raw tool markup unsanitized."""
+    from code02.blueprint import Blueprint
+    from code02.orchestrator import Orchestrator
+    from code02.providers import LLMResponse, ProviderRouter
+    from code02.tools import builtin_tools
+    from code02.tools_registry import ToolRegistry
+    from conftest import mock_settings
+
+    class MarkupRouter:
+        def chat(self, messages, tools, user_text="", think=None):
+            return LLMResponse(content="<tool_call>\n<function=>\n</function>\n</tool_call>")
+
+        def chat_stream(self, messages, tools, user_text="", on_delta=None, think=None):
+            resp = self.chat(messages, tools, user_text, think=think)
+            if on_delta and resp.content:
+                on_delta(resp.content)
+            return resp
+
+    registry = ToolRegistry(tools=builtin_tools(memory), confirmer=lambda p: True,
+                            log_action=memory.log_action)
+    agent = Orchestrator(memory, registry, MarkupRouter(),
+                         Blueprint.default(mock_settings()))
+    # capability-sounding mid-sentence must NOT short-circuit
+    reply = agent.run("I'm developing you, can you hear me properly?", session="t")
+    assert "can play songs" not in reply.lower(), reply
+    # markup-only LLM output must never be returned/spoken raw
+    assert "<tool" not in reply.lower(), reply
+    assert "function" not in reply.lower(), reply
+    # genuine capability question still gets the one-liner
+    cap = agent.run("Can you able to search?", session="t")
+    assert "can search" in cap.lower(), cap
+
+
+def test_polluted_queries_cleaned_live_log():
+    """Live 2026-12-29 queries: 'want song like kind of anime song',
+    'didn tell one want song only sensitive want actually song' —
+    extracted query must be the clean song phrase only."""
+    cases = {
+        "I want you to put some song like a kind of anime song.": "anime song",
+        "No, I didn't tell that one. I want you to put some song. "
+        "You only sensitive. I want you to actually put some song.": "song",
+        "I want you to put any thamuls on.": "tamil",
+        "Yeah, you can search, play something. I want you to play.": None,  # qty-less
+    }
+    for phrase, needle in cases.items():
+        intent = classify_intent(phrase)
+        if needle is None:
+            continue  # qty-less play handled below via play fallback
+        q = ((intent.query or "") + " " + (intent.extras.get("also_play") or "")).lower()
+        assert needle in q, (phrase, intent)
+        for junk in ("want song like", "didn", "tell one", "only sensitive",
+                     "actually put", "kind of"):
+            assert junk not in q, (phrase, intent, junk)
+
+
+def test_play_something_is_play_not_search():
+    """'Yeah, you can search, play something. I want you to play.'
+    must PLAY (user corrected the search hijack live)."""
+    intent = classify_intent("Yeah, you can search, play something. I want you to play.")
+    assert intent.kind in ("play", "chat"), intent
+    assert intent.kind != "search", intent
+
+
 def test_intent_path_executes_open_before_llm(memory):
     """Deterministic-first: open intents execute via tool registry
     without touching the LLM router."""

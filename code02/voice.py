@@ -43,11 +43,21 @@ SILENCE_SECONDS = 1.6
 
 def _is_incomplete(text: str) -> bool:
     """True when a transcript ends mid-thought (conjunction/preposition/
-    article, or a want/told/say + verb with no object yet) — the
-    recorder should keep going and join the next chunk."""
+    article, a cut-off fragment like 'Can we ro-', or a want/told/say
+    + verb with no object yet) — recorder should keep going."""
     words = _normalize(text).split()
     if not words:
         return False
+    # Cut-off word fragment (release chopped mid-word: 'ro-', 'r-').
+    # Only true fragments count: 1-char tails, or a 2-char tail that is
+    # not a complete common word ("me", "we", "us", "an" are complete).
+    if len(words) >= 2 and len(words[-1]) == 1:
+        return True
+    if len(words) >= 2 and len(words[-1]) == 2 and words[-1] not in {
+            "to", "of", "in", "on", "is", "it", "be", "do", "go", "up", "or",
+            "me", "we", "us", "an", "am", "hi", "ok", "no",
+    } and words[-2] in {"can", "you", "we", "i", "let", "lets"}:
+        return True
     if words[-1] in {
         "and", "to", "of", "the", "a", "an", "in", "on", "for", "with",
         "about", "is", "are", "was", "will", "would", "told", "say", "said",
@@ -390,16 +400,21 @@ class VoiceEngine:
         float_audio = audio.astype("float32") / 32768.0
 
         # Speed-tuned (measured on real captures 2026-12-22): beam1 +
-        # no VAD + short prompt = ~3.6s vs ~4.3-6s before, same text.
-        # VAD is redundant here — _record_utterance already endpointed
-        # on energy; beam3 only helped garbled fast speech marginally.
+        # no VAD = ~3.6s vs ~4.3-6s before. VAD is redundant here —
+        # _record_utterance already endpointed on energy.
+        # Vocabulary-rich prompt (replay-proven 2026-12-29): biases the
+        # decoder toward words this user actually says — notably
+        # 'Tamil songs' over the garble 'Tumblr songs' (same audio,
+        # current prompt -> 'Tumblr', rich prompt -> 'Tamil').
         def _run(language):
             segments, _info = model.transcribe(
                 float_audio, language=language, beam_size=1, vad_filter=False,
                 without_timestamps=True,
                 condition_on_previous_text=False,
                 initial_prompt="Hey 02, CODE-02 voice assistant. "
-                               "Anime, songs, YouTube, Chrome, news, time.",
+                               "Anime songs, Tamil songs, romantic songs, movies, "
+                               "mystery, love, YouTube, Chrome, Firefox, news, "
+                               "latest releases, time, joke.",
                 no_speech_threshold=0.85,
                 temperature=0,
             )

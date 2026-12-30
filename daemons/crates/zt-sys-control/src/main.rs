@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 use zt_common::{DaemonError, DaemonResult, ErrorInfo};
 
 fn err(code: &str, retryable: bool, msg: String) -> DaemonError {

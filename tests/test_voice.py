@@ -390,7 +390,9 @@ def test_whisper_speed_params(monkeypatch):
     assert engine._transcribe_whisper_audio(audio, peak=0.3) == "hello there"
     assert seen["beam_size"] == 1
     assert seen["vad_filter"] is False
-    assert len(seen["initial_prompt"]) < 80
+    # Vocabulary-rich prompt (replay-proven: 'Tumblr' -> 'Tamil' fix).
+    assert "Tamil songs" in seen["initial_prompt"]
+    assert "Firefox" in seen["initial_prompt"]
 
 
 def test_autodetect_retry_skipped_when_quiet(monkeypatch):

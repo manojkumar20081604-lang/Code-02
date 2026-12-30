@@ -31,10 +31,15 @@ def clap_enabled() -> bool:
 
 @dataclass
 class ClapDetector:
-    """Envelope-fed double-clap detector (pure, clock-injectable)."""
+    """Envelope-fed double-clap detector (pure, clock-injectable).
 
-    peak_threshold: float = 0.35      # chunk RMS must exceed this
-    attack_ratio: float = 2.2         # vs rolling median-ish baseline
+    Threshold raised 0.35 -> 0.50 after live false-triggers: loud
+    speech syllables (peaks 0.35-0.50) were double-transienting.
+    Real handclaps at conversational distance measure well above
+    speech; tune via CODE02_CLAP_PEAK if your room/mic differs."""
+
+    peak_threshold: float = float(os.environ.get("CODE02_CLAP_PEAK", "0.50"))
+    attack_ratio: float = 2.6         # vs rolling median-ish baseline
     min_gap: float = 0.12             # seconds between the two claps
     max_gap: float = 0.60
     refractory: float = 1.5           # seconds after a trigger

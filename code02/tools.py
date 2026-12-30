@@ -681,18 +681,35 @@ _music_stop = threading.Event()
 _music_thread: threading.Thread | None = None
 
 
-def _play_music_samples(data, rate: int) -> bool:
+def _play_music_samples(data, rate: int, _started: threading.Event | None = None) -> bool:
+    """Play music samples; returns True only if audio actually started
+    (stream active within 1s). Callers must not claim 'Playing' on
+    False — live bug: repeated 'Playing X' with silence."""
+    started = _started if _started is not None else threading.Event()
     try:
         import sounddevice as sd
 
         sd.play(data, samplerate=rate)
+
+        def _watch() -> None:
+            for _ in range(20):
+                if _music_stop.is_set():
+                    return
+                stream = sd.get_stream()
+                if stream is not None and stream.active:
+                    started.set()
+                    return
+                time.sleep(0.05)
+
+        threading.Thread(target=_watch, daemon=True).start()
         while True:
             if _music_stop.is_set():
                 sd.stop()
-                return True
+                return started.is_set()
             stream = sd.get_stream()
             if stream is None or not stream.active:
-                return True
+                return started.is_set()
+            started.set()
             time.sleep(0.05)
     except Exception:
         return False
@@ -757,6 +774,17 @@ def _play_song_impl(query: str) -> str:
 
         webbrowser.open("https://www.youtube.com/results?search_query=" + quote_plus(query))
         return f"Couldn't play directly — opened YouTube search for {query} in your browser."
+    return _start_music(path, query)
+
+
+def _start_music(path: Path, query: str) -> str:
+    """Decode + start playback, VERIFY the stream actually started.
+
+    Returns 'Playing ...' only when sounddevice confirms an active
+    stream; otherwise an honest failure (live bug: 'Playing' claimed
+    repeatedly with silence — the user heard nothing)."""
+    global _music_thread
+    _halt_music()
     try:
         import numpy as np
 
@@ -770,11 +798,26 @@ def _play_song_impl(query: str) -> str:
             samples = samples.reshape(-1, nchannels).mean(axis=1)
     except Exception:
         return f"FAILED: downloaded audio could not be decoded for {query}."
+    started = threading.Event()
+    result: dict = {}
+
+    def _run() -> None:
+        # Tolerate test doubles with the old (data, rate) signature.
+        try:
+            result["ok"] = _play_music_samples(samples, rate, _started=started)
+        except TypeError:
+            result["ok"] = _play_music_samples(samples, rate)
+            if result["ok"]:
+                started.set()
+
     _music_stop.clear()
-    _music_thread = threading.Thread(
-        target=_play_music_samples, args=(samples, rate), daemon=True)
+    _music_thread = threading.Thread(target=_run, daemon=True)
     _music_thread.start()
-    return f"Playing {query}."
+    if started.wait(timeout=2.0):
+        return f"Playing {query}."
+    _halt_music()
+    return (f"FAILED: audio device did not start for {query} "
+            "(another app may be using the speaker).")
 
 
 def _stop_music_impl() -> str:
@@ -803,27 +846,8 @@ def _play_song_via_daemon(query: str) -> str | ToolResult:
 
 
 def _play_wav_file(path: Path, query: str) -> str:
-    """Play a downloaded WAV via sounddevice (shared with _play_song_impl)."""
-    global _music_thread
-    _halt_music()
-    try:
-        import numpy as np
-
-        wf = wave.open(str(path), "rb")
-        rate = wf.getframerate()
-        nchannels = wf.getnchannels()
-        frames = wf.readframes(wf.getnframes())
-        wf.close()
-        samples = np.frombuffer(frames, dtype=np.int16).astype("float32") / 32768.0
-        if nchannels > 1:
-            samples = samples.reshape(-1, nchannels).mean(axis=1)
-    except Exception:
-        return f"FAILED: downloaded audio could not be decoded for {query}."
-    _music_stop.clear()
-    _music_thread = threading.Thread(
-        target=_play_music_samples, args=(samples, rate), daemon=True)
-    _music_thread.start()
-    return f"Playing {query}."
+    """Play a downloaded WAV via sounddevice (verified start)."""
+    return _start_music(path, query)
 
 
 def _stop_music_via_daemon() -> str | ToolResult:

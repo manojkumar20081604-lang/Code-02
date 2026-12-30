@@ -8,10 +8,18 @@ def _feed(det: ClapDetector, envelope: list[tuple[float, float]]) -> list[bool]:
 
 def test_double_clap_triggers():
     det = ClapDetector()
-    env = [(0.01, 0.0), (0.02, 0.1), (0.60, 0.30), (0.05, 0.40), (0.62, 0.55)]
+    env = [(0.01, 0.0), (0.02, 0.1), (0.70, 0.30), (0.05, 0.40), (0.72, 0.55)]
     out = _feed(det, env)
     assert out[-1] is True
     assert out.count(True) == 1
+
+
+def test_loud_speech_no_trigger():
+    """Live false-trigger: loud speech syllables (0.38-0.49 peaks)
+    must not double-transient into a wake."""
+    det = ClapDetector()
+    env = [(0.05, 0.0), (0.42, 0.15), (0.10, 0.30), (0.48, 0.45), (0.12, 0.6)]
+    assert _feed(det, env).count(True) == 0
 
 
 def test_single_clap_no_trigger():

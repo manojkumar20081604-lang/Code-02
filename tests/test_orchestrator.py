@@ -344,8 +344,13 @@ def test_play_song_downloads_and_plays(memory, monkeypatch, tmp_path):
         wf.writeframes(b"\x00\x00" * 4410)
     monkeypatch.setattr(tools_mod, "_download_song", lambda q: wav_path)
     played = {}
-    monkeypatch.setattr(tools_mod, "_play_music_samples",
-                        lambda data, rate: played.update(rate=rate, n=len(data)) or True)
+    def _fake_play(data, rate, _started=None):
+        played.update(rate=rate, n=len(data))
+        if _started is not None:
+            _started.set()
+        return True
+
+    monkeypatch.setattr(tools_mod, "_play_music_samples", _fake_play)
     registry = ToolRegistry(tools=builtin_tools(memory), confirmer=lambda p: True,
                             log_action=memory.log_action)
     result = registry.execute_result("play_song", {"query": "test song"})

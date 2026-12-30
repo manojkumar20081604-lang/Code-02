@@ -427,19 +427,25 @@ class HudWindow(QMainWindow):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
-        # top bar
+        # top bar — column widths mirror the body below (left 240 /
+        # center stretch / right 400) so CODE-02 centers over the
+        # avatar column, not the full window (screenshot misalignment).
         top = QWidget()
         top_layout = QHBoxLayout(top)
+        top_layout.setContentsMargins(0, 0, 0, 0)
+        top_layout.setSpacing(0)
         self._sys_label = QLabel("SYS.CODE02 // CORE ONLINE")
         self._sys_label.setStyleSheet("color:#5c0f1c;font-family:Consolas;font-size:12px")
+        self._sys_label.setFixedWidth(240)
         self._brand_label = QLabel("CODE-02")
         self._brand_label.setStyleSheet(f"color:{RED};font-size:24px;font-weight:800;letter-spacing:8px")
+        self._brand_label.setAlignment(Qt.AlignCenter)
         self._clock_label = QLabel("")
         self._clock_label.setStyleSheet(f"color:{RED};font-family:Consolas;font-size:15px;font-weight:700")
+        self._clock_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self._clock_label.setFixedWidth(400)
         top_layout.addWidget(self._sys_label)
-        top_layout.addStretch()
-        top_layout.addWidget(self._brand_label)
-        top_layout.addStretch()
+        top_layout.addWidget(self._brand_label, stretch=1)
         top_layout.addWidget(self._clock_label)
         root.addWidget(top)
 
@@ -577,6 +583,24 @@ class HudWindow(QMainWindow):
         cmd_row.addWidget(self._command_input, stretch=1)
         cmd_row.addWidget(interrupt)
         rv.addLayout(cmd_row)
+        # Dedicated SEARCH control (user request): type a topic and
+        # search instantly — bypasses all voice routing entirely.
+        search_row = QHBoxLayout()
+        self._search_input = QLineEdit()
+        self._search_input.setPlaceholderText("🔍 Search the web or YouTube…")
+        self._search_input.returnPressed.connect(self._run_search_control)
+        search_web_btn = QPushButton("WEB")
+        search_web_btn.setStyleSheet(f"background:#07150d;border:1.5px solid #1e9e4f;color:{GREEN};"
+                                     "padding:9px 12px;font-size:12px;font-weight:700")
+        search_web_btn.clicked.connect(lambda: self._run_search_control("web"))
+        search_yt_btn = QPushButton("YOUTUBE")
+        search_yt_btn.setStyleSheet(f"background:#170a0e;border:1.5px solid #6b1020;color:#ff8fa3;"
+                                    "padding:9px 12px;font-size:12px;font-weight:700")
+        search_yt_btn.clicked.connect(lambda: self._run_search_control("youtube"))
+        search_row.addWidget(self._search_input, stretch=1)
+        search_row.addWidget(search_web_btn)
+        search_row.addWidget(search_yt_btn)
+        rv.addLayout(search_row)
         self._mic_button = QPushButton("LISTEN — PUSH TO TALK")
         self._mic_button.setStyleSheet(
             f"background:#07150d;border:1.5px solid #1e9e4f;color:{GREEN};padding:14px;font-size:14px;letter-spacing:2px")
@@ -599,6 +623,34 @@ class HudWindow(QMainWindow):
         self._tick_telemetry()
         self._avatar.clicked.connect(self._cycle_theme)
         self._command_input.installEventFilter(self)
+        self._search_input.installEventFilter(self)
+
+    def _run_search_control(self, source: str = "web") -> None:
+        """SEARCH button/box: deterministic search, no voice routing.
+
+        Typed topic -> web_search (spoken headlines) or YouTube search
+        page in Chrome. This is the reliable path when voice phrasing
+        is ambiguous — the user always has direct control."""
+        topic = self._search_input.text().strip()
+        if not topic:
+            self._append_log("[search] type a topic first, then press WEB or YOUTUBE")
+            self._search_input.setFocus()
+            return
+        if self._busy:
+            self._append_log("[search] busy — wait for the current answer")
+            return
+        self._search_input.clear()
+        if source == "youtube":
+            from urllib.parse import quote_plus
+
+            url = "https://www.youtube.com/results?search_query=" + quote_plus(topic)
+            self._command_input.setText(f"open {url}")
+            self._submit(from_voice=False)
+            self._append_log(f"[search] YouTube: {topic}")
+        else:
+            self._command_input.setText(f"search for {topic}")
+            self._submit(from_voice=False)
+            self._append_log(f"[search] web: {topic}")
 
     def _populate_mic_devices(self) -> None:
         try:
@@ -1358,6 +1410,15 @@ class HudWindow(QMainWindow):
             self._append_log(f"[clap] skipped ({exc})")
 
     def _on_clap_wake(self) -> None:
+        # Never fight an active hold-to-talk recording or always-listen
+        # turn: loud syllables in normal speech false-trigger the
+        # detector (live log: clap during PTT chopped sentences and
+        # flipped modes). Clap only wakes from idle/background.
+        ptt_active = (getattr(self, "_wake_thread", None) is not None
+                      and self._wake_thread.is_alive())
+        if ptt_active:
+            self.voice.debug("clap ignored (hold-to-talk recording in progress)")
+            return
         self.voice.debug("clap wake detected")
         self._append_log("[clap] wake!")
         try:

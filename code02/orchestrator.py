@@ -31,8 +31,27 @@ def _web_query(low: str) -> str | None:
 
     Command preambles are stripped first ('i want you to play the rest
     of the security news' must search 'security', not the sentence —
-    live garble 2026-12-28)."""
-    text = low.strip().rstrip(".!?")
+    live garble 2026-12-28). Negative corrections keep only the tail:
+    'hey, i am not asking what is X. i am asking the news' and
+    'not whether latest cyber security news' must search the topic,
+    never the whole complaint sentence (live 2026-12-29)."""
+    text = (low or "").strip().lower().rstrip(".!?")
+    # Negative correction: the LAST 'asking' clause wins
+    # ('... i am not asking what is X. i am asking the news' -> 'news';
+    # anchoring on the first 'asking' kept the complaint as query).
+    asking_hits = list(re.finditer(r"\basking\b", text))
+    if asking_hits and re.search(r"\bnot\b", text[: asking_hits[-1].end()]):
+        tail = text[asking_hits[-1].end():].strip(" ,.")
+        text = re.sub(r"^(?:the|whether)\s+", "", tail)
+    elif re.match(r"^(?:not|no)\b", text):
+        text = re.sub(r"^(?:not|no)\s+(?:whether\s+)?", "", text)
+    # 'i am asking whether the cybersecurity news' / 'i am asking what
+    # is the latest ... attack ... where it has happened' -> topic tail.
+    text = re.sub(r"^(?:hey\s*,?\s*)?(?:i am asking|i m asking|asking)\s+(?:whether\s+|what is\s+(?:the\s+)?|about\s+)?", "", text)
+    text = re.sub(r"\bwhere (?:it|has|have|did)\b.*$", "", text).strip(" ,")
+    # Bare topic-before-news with no pattern anchor:
+    # 'cybersecurity news, okay' -> 'cybersecurity'
+    text = re.sub(r",?\s*(?:okay|ok)\s*$", "", text)
     # Explicit searches are already clean — never mangle them.
     if not re.match(r"^(?:search for|google|look up)\b", text):
         # Strip command filler around news phrasing only:
@@ -51,6 +70,7 @@ def _web_query(low: str) -> str | None:
         r"news\s+(?:about|on)\s+(.+)$",
         r"headlines(?:\s+(?:about|on|for)\s+(.+))?$",
         r"(.+?)\s+news$",
+        r"^([a-z][a-z ]{2,40}?)\s+news$",
     ]
     for pattern in patterns:
         match = re.search(pattern, text)
@@ -58,8 +78,12 @@ def _web_query(low: str) -> str | None:
             query = match.group(1).strip() if match.lastindex else ""
             query = re.sub(r"\s+news$", "", query).strip()
             query = re.sub(r"^(the|a|an)\s+", "", query)
-            # Drop dangling filler any preamble pass left behind.
-            query = re.sub(r"^(?:of\s+the\s+|the\s+|of\s+)+", "", query)
+            # Drop dangling filler/complaint prefixes any pass left:
+            # 'i am asking whether the cybersecurity' -> 'cybersecurity'
+            query = re.sub(
+                r"^(?:i\s+am\s+asking\s+(?:whether\s+|what\s+is\s+)?"
+                r"|asking\s+(?:whether\s+)?|whether\s+|what\s+is\s+(?:the\s+)?"
+                r"|of\s+the\s+|the\s+|of\s+)+", "", query)
             query = re.sub(r"\s+", " ", query).strip()
             if query and "file" not in query and len(query) >= 3:
                 return query
@@ -97,12 +121,23 @@ def _news_reply(tool_text: str, topic: str) -> str:
         words = {w.strip(".,:;!?\"'()[]").lower() for w in t.split()}
         return not (words & _NON_ENGLISH_WORDS)
 
-    titles = [t for t in titles if t and _looks_english(t)][:4]
+    # Dictionary/definition results ('ATTACK Definition & Meaning') are
+    # never news — reading them aloud was the live complaint.
+    def _is_dictionary(t: str) -> bool:
+        low_t = t.lower()
+        return any(k in low_t for k in (
+            "definition & meaning", "definition and meaning",
+            "meaning - cambridge", "merriam-webster",
+            "english meaning", "pronunciation",
+        ))
+
+    titles = [t for t in titles if t and _looks_english(t) and not _is_dictionary(t)][:4]
+    display_topic = topic.strip() or "that"
     if not titles:
-        return (f"I found news about {topic}, but the top results weren't in English, "
+        return (f"I found news about {display_topic}, but the top results weren't in English, "
                 "so I won't read them aloud. Full links are in the activity log.")
     joined = ". ".join(t.rstrip(".") for t in titles)
-    return f"Latest news on {topic}: {joined}. Full links are in the activity log."
+    return f"Latest news on {display_topic}: {joined}. Full links are in the activity log."
 
 
 def _calc_expression(low: str) -> str | None:
@@ -383,6 +418,8 @@ class Orchestrator:
             return self._run_tool("morning_briefing", {}, session, epoch)
         if intent.kind == "recall":
             return self._last_conversation_reply(session)
+        if intent.kind == "search":
+            return self._search_reply(intent, session, epoch)
         if intent.kind == "stop_music":
             return self._run_tool("stop_music", {}, session, epoch)
         if intent.kind == "close" and intent.app:
@@ -397,6 +434,25 @@ class Orchestrator:
                 return f"{opened} {played}".strip()
             return opened
         return None
+
+    def _search_reply(self, intent, session: str, epoch: int) -> str:
+        """Execute a search intent. YouTube -> open results page in the
+        default browser; web -> Bing results summarized (English
+        titles, like news). Empty topic asks once — never guesses."""
+        from urllib.parse import quote_plus
+
+        topic = (intent.query or "").strip()
+        source = (intent.extras or {}).get("source")
+        if intent.extras.get("needs_topic") or not topic:
+            return "What should I search for, my lord?"
+        if source == "youtube":
+            url = "https://www.youtube.com/results?search_query=" + quote_plus(topic)
+            # Reuse the verified browser-direct open path.
+            opened = self._run_tool("open_app", {"name": url}, session, epoch)
+            clean = re.sub(r"^(done|unverified|failed|ask|started):\s*", "", opened or "").strip()
+            return f"Searching YouTube for {topic}. {clean}".strip()
+        result = self._run_tool("web_search", {"query": topic}, session, epoch)
+        return _news_reply(result, topic)
 
     # -- deterministic fast paths -----------------------------------------
     def _last_conversation_reply(self, session: str) -> str:
@@ -476,6 +532,25 @@ class Orchestrator:
             name = self.memory.list_facts().get("name", "")
             greeting = f"Hello {name}." if name else "Hello boss."
             return f"{greeting} It is {when}." if when else greeting
+        # Capability checks get ONE short line, never a lecture
+        # (live: 'Can you able to search?' produced a 10s+ monologue
+        # the user had to interrupt with 'keep it simple').
+        # STRICT: the capability verb must be the MAIN verb — sentences
+        # merely containing 'can you hear' mid-clause ('I'm developing
+        # you, can you hear me properly?') are NOT capability checks.
+        _cap = re.match(
+            r"^(?:hey 02[,\s]+)?(?:can you|could you|are you able to|you able to|"
+            r"can you able to|could you able to)\s+(?:able\s+to\s+)?"
+            r"(search|play|open|hear|listen)\b", low)
+        if _cap and not re.search(
+                r"\b(search for|play\s+(?:a|any|some)\b.+?\s+(song|songs|music)"
+                r"|open\s+(?:my|the|youtube|chrome|firefox))\b", low):
+            verb = _cap.group(1)
+            if verb == "search":
+                return "Yes, my lord, I can search. Just tell me what to find."
+            if verb in ("play", "hear", "listen"):
+                return "Yes, my lord, I can play songs. Just tell me which one."
+            return "Yes, my lord, I can do that. Tell me what you need."
         if "who are you" in low or "your name" in low or "what are you" in low:
             return ("I am 02.")
         if clean_low.startswith(("thank you", "thanks")):
@@ -577,8 +652,10 @@ class Orchestrator:
         # the model guesses actions and burns all steps (live-log loop).
         if _is_vague_reply(user_text):
             try:
+                from .providers import strip_tool_markup
+
                 resp = self.router.chat(messages, [], user_text=user_text, think=False)
-                vague = (resp.content or "").strip()
+                vague = strip_tool_markup(resp.content or "")
             except Exception:  # noqa: BLE001 - fall back to a canned line
                 vague = ""
             if vague:
@@ -682,8 +759,10 @@ class Orchestrator:
         # Steps exhausted: answer plainly from the conversation instead
         # of erroring out (the tool loop was guessing on vague input).
         try:
+            from .providers import strip_tool_markup
+
             final = self.router.chat(messages, [], user_text=user_text, think=False)
-            content = (final.content or "").strip()
+            content = strip_tool_markup(final.content or "")
         except Exception:  # noqa: BLE001
             content = ""
         if content:
