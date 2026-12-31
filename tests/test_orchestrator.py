@@ -76,6 +76,19 @@ def test_fast_path_identity_and_greeting(memory):
     assert "Anytime" in agent.run("thank you", session="t")
 
 
+def test_router_hard_pins_llama_only():
+    """User requirement: Qwen (llama) is the ONLY brain when pinned.
+    Ollama/mock/cloud must never silently substitute."""
+    from code02.providers import ProviderRouter
+    from conftest import mock_settings
+
+    cfg = mock_settings()
+    cfg.provider = "llama"
+    router = ProviderRouter.from_settings(cfg)
+    assert router._order("anything at all") == ["llama"]
+    assert router._order("research and explain in detail please") == ["llama"]
+
+
 def test_router_retries_llama_503_then_succeeds():
     """llama-server 503 = single KV slot busy. Router must wait + retry
     the SAME provider instead of failing over to a 404 Ollama / mock."""

@@ -499,6 +499,12 @@ class ProviderRouter:
         return cls(profiles, settings)
 
     def _order(self, user_text: str) -> list[str]:
+        # HARD PIN (user requirement 2026-12-30): when pinned to llama,
+        # Qwen via llama.cpp is the ONLY brain. No fallback to Ollama,
+        # mock, or cloud — if llama-server is down the turn fails
+        # honestly instead of silently changing models.
+        if self.pinned == "llama" and "llama" in self.profiles:
+            return ["llama"]
         if self.pinned and self.pinned in self.profiles:
             rest = [n for n in self.profiles if n != self.pinned]
             order = [self.pinned, *rest]

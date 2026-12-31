@@ -399,16 +399,29 @@ class VoiceEngine:
         model = self._get_whisper_model()
         float_audio = audio.astype("float32") / 32768.0
 
-        # Speed-tuned (measured on real captures 2026-12-22): beam1 +
-        # no VAD = ~3.6s vs ~4.3-6s before. VAD is redundant here —
-        # _record_utterance already endpointed on energy.
-        # Vocabulary-rich prompt (replay-proven 2026-12-29): biases the
-        # decoder toward words this user actually says — notably
-        # 'Tamil songs' over the garble 'Tumblr songs' (same audio,
-        # current prompt -> 'Tumblr', rich prompt -> 'Tamil').
+        # Speed-tuned (measured on real captures): beam1. Hotwords +
+        # vocabulary prompt are the OpenJarvis pattern (speech/
+        # faster_whisper.py, #1301): hotwords fix mishearings of names
+        # the user actually says ('Tamil' -> 'Tumblr'), ALWAYS paired
+        # with vad_filter=True so hinted words can't hallucinate in
+        # noise. Replay-proven on real captures 2026-12-29.
         def _run(language):
+            kwargs: dict = {}
+            try:
+                from inspect import signature as _sig
+
+                if "hotwords" in _sig(model.transcribe).parameters:
+                    kwargs["hotwords"] = (
+                        "Tamil songs, romantic songs, anime songs, movies, "
+                        "mystery, love, YouTube, Chrome, Firefox, news, "
+                        "latest releases, time"
+                    )
+                    kwargs["vad_filter"] = True
+            except Exception:
+                pass
             segments, _info = model.transcribe(
-                float_audio, language=language, beam_size=1, vad_filter=False,
+                float_audio, language=language, beam_size=1,
+                vad_filter=kwargs.get("vad_filter", False),
                 without_timestamps=True,
                 condition_on_previous_text=False,
                 initial_prompt="Hey 02, CODE-02 voice assistant. "
@@ -417,6 +430,7 @@ class VoiceEngine:
                                "latest releases, time, joke.",
                 no_speech_threshold=0.85,
                 temperature=0,
+                **({"hotwords": kwargs["hotwords"]} if "hotwords" in kwargs else {}),
             )
             return " ".join(seg.text for seg in segments).strip()
 
