@@ -321,6 +321,53 @@ def test_play_something_is_play_not_search():
     assert intent.kind != "search", intent
 
 
+def test_open_google_and_search_query_not_polluted():
+    """Live 2026-12-30: 'Open Google and search for latest
+    cybersecurity attacks' searched 'and latest cybersecurity
+    attacks' -> generic news. Topic must strip the conjunction."""
+    intent = classify_intent("Open Google and search for latest cybersecurity attacks.")
+    assert intent.kind == "search", intent
+    assert intent.query == "latest cybersecurity attacks", intent.query
+    assert not intent.query.startswith("and "), intent.query
+
+
+def test_empty_tool_calls_do_not_burn_steps(memory):
+    """Live 2026-12-30: Qwen emitted {"name": "", ...} tool calls;
+    the loop executed 'Unknown tool' 6 times (10s+ stall) then gave
+    up. Empty-name calls must be ignored as no-tool-calls."""
+    from code02.blueprint import Blueprint
+    from code02.orchestrator import Orchestrator
+    from code02.providers import LLMResponse
+    from code02.tools import builtin_tools
+    from code02.tools_registry import ToolRegistry
+    from conftest import mock_settings
+
+    class EmptyToolRouter:
+        def __init__(self):
+            self.calls = 0
+
+        def chat(self, messages, tools, user_text="", think=None):
+            self.calls += 1
+            return LLMResponse(
+                content="Of course, my lord.",
+                tool_calls=[{"id": "x", "type": "function",
+                             "function": {"name": "", "arguments": {}}}])
+
+        def chat_stream(self, messages, tools, user_text="", on_delta=None, think=None):
+            resp = self.chat(messages, tools, user_text, think=think)
+            if on_delta and resp.content:
+                on_delta(resp.content)
+            return resp
+
+    registry = ToolRegistry(tools=builtin_tools(memory), confirmer=lambda p: True,
+                            log_action=memory.log_action)
+    router = EmptyToolRouter()
+    agent = Orchestrator(memory, registry, router, Blueprint.default(mock_settings()))
+    reply = agent.run("I want you to tell me something.", session="t")
+    assert "Of course" in reply, reply
+    assert router.calls == 1, router.calls  # no step-burning retries
+
+
 def test_intent_path_executes_open_before_llm(memory):
     """Deterministic-first: open intents execute via tool registry
     without touching the LLM router."""

@@ -146,7 +146,12 @@ def _search_request(low: str) -> Intent | None:
     topic = (m.group(1) if m else "").strip()
     # Strip source words from the topic tail.
     topic = re.sub(r"\b(?:on|in)\s+(?:youtube|google|bing|the\s+web|web)\s*$", "", topic).strip()
-    topic = re.sub(r"^(?:for\s+)+", "", topic).strip()
+    # Leading conjunctions/filler from compound phrasing must not leak
+    # into the query ('open google and search for latest cyber attacks'
+    # -> 'latest cyber attacks', not 'and latest cyber attacks').
+    topic = re.sub(r"^(?:and\s+|then\s+|for\s+|about\s+|the\s+|a\s+|an\s+)+", "", topic).strip()
+    # Drop a leading 'and' left by source consumption ('google and ...').
+    topic = re.sub(r"^and\s+", "", topic).strip()
     words = [w for w in re.findall(r"[a-z0-9']+", topic) if w not in _SEARCH_FILLER]
     topic = " ".join(words).strip()
     return Intent(
@@ -318,6 +323,24 @@ def classify_intent(text: str) -> Intent:
     search_intent = _search_request(low)
     if search_intent is not None:
         return search_intent
+
+    # --- news questions (fallback AFTER explicit search):
+    # 'when did the last cyber attack happen?', 'what happened in the
+    # news today'. Must SEARCH — answering from memory hallucinates
+    # (live: 'happened just moments ago' + invented emulator story).
+    if re.search(r"\b(news|headlines|latest)\b", low) and \
+            re.search(r"\b(when|what|where|happened|attack|today|latest|recent)\b", low):
+        topic = low
+        topic = re.sub(r"^(?:.*?)(?:when did|what is|what was|where did|"
+                       r"tell me about|i am asking)\s+", "", topic)
+        topic = re.sub(r"\b(the\s+)?(last|latest|recent|current)\b", " ", topic)
+        topic = re.sub(r"\b(happen|happened|occur|occurred)\b.*$", "", topic)
+        topic = re.sub(r"\b(news|headlines)\b", " ", topic)
+        topic = re.sub(r"\b(when|what|where|did|does|is|was|were|the|a|an)\b", " ", topic)
+        topic = re.sub(r"\s+", " ", topic).strip(" ,")
+        return Intent(kind="search", query=topic or None, raw=raw,
+                      extras={"source": None, "needs_topic": not bool(topic),
+                              "news": True})
 
     # --- close (before open/play: 'close chrome' must not open) ---
     m_close = re.search(r"\bclose\s+(?:my\s+|the\s+)?(.+)$", low)

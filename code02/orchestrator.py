@@ -403,6 +403,13 @@ class Orchestrator:
             return ""
         if len(words) < 4:
             return ""
+        # Vague/short conversational turns ("tell me something") have
+        # no recall value either — semantic search there cost 6s live.
+        try:
+            if _is_vague_reply(query):
+                return ""
+        except Exception:
+            pass
         try:
             import concurrent.futures
 
@@ -413,10 +420,15 @@ class Orchestrator:
                     "query": query, "session_id": session, "limit": 4,
                 })
 
-            # Hard time-box: recall is an enhancement, never a gate.
-            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
+            # Hard time-box WITHOUT joining the worker on timeout:
+            # ThreadPoolExecutor.__exit__ waits for the stuck embed,
+            # silently defeating the budget (measured live: 6s).
+            ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+            try:
                 future = ex.submit(_search)
                 result = future.result(timeout=3.0)
+            finally:
+                ex.shutdown(wait=False)
             hits = result.get("hits") or []
         except Exception:
             return ""
@@ -781,7 +793,14 @@ class Orchestrator:
             else:
                 response = self.router.chat(
                     messages, tools, user_text=user_text, think=False)
-            if not response.has_tool_calls:
+            # Empty-name tool calls (Qwen glitch: {"name": "", ...}) are
+            # NOT tool calls — executing them burns all 6 steps on
+            # 'Unknown tool' (live: 'I want you to tell me.' -> 10s+ stall).
+            _real_calls = [
+                c for c in (response.tool_calls or [])
+                if ((c.get("function") or {}).get("name") or "").strip()
+            ]
+            if not _real_calls:
                 from .providers import strip_tool_markup
 
                 content = strip_tool_markup(response.content or "")
@@ -815,9 +834,9 @@ class Orchestrator:
             self._state("WORKING")
             messages.append({
                 "role": "assistant", "content": response.content or None,
-                "tool_calls": response.tool_calls,
+                "tool_calls": _real_calls,
             })
-            for call in response.tool_calls:
+            for call in _real_calls:
                 if epoch != self._epoch or self.cancel_event.is_set():
                     return ""
                 fn = call.get("function", {})
@@ -853,6 +872,8 @@ class Orchestrator:
         return "I tried a few things but got stuck. Could you tell me exactly what you'd like?"
 
     def _run_tool(self, name: str, args: dict, session: str, epoch: int, announce: bool = False) -> str:
+        if not (name or "").strip():
+            return "failed: empty tool name (model glitch ignored)"
         self._log(f"02: calling tool > {name}({args})")
         self.on_event("tool", name)
         result = self.registry.execute_result(name, args, session=session)
