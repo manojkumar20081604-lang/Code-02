@@ -606,8 +606,8 @@ class Orchestrator:
         if re.fullmatch(r"(hi|hello|hey|hi 02|hello 02|hey 02)", clean_low):
             when = self._run_tool("get_current_time", {}, session, epoch)
             when = re.sub(r"^(done|unverified|failed):\s*", "", when).strip()
-            name = self.memory.list_facts().get("name", "")
-            greeting = f"Hello {name}." if name else "Hello boss."
+            # Never address by name (user preference) — always my lord.
+            greeting = "Hello, my lord."
             return f"{greeting} It is {when}." if when else greeting
         # Capability checks get ONE short line, never a lecture
         # (live: 'Can you able to search?' produced a 10s+ monologue

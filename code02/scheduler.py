@@ -272,12 +272,8 @@ def build_morning_digest(memory, *, narrator=None, newsfetch=None) -> str:
     tests; production passes the web-search tool output).
     """
     now = datetime.now()
-    name = ""
-    try:
-        name = (memory.list_facts().get("name") or "").strip()
-    except Exception:
-        name = ""
-    hello = f"Good morning, my lord." if not name else f"Good morning, {name}, my lord."
+    # Never address by name (user preference) — always my lord.
+    hello = "Good morning, my lord."
     parts = [hello, f"It is {now.strftime('%A, %d %B %Y, %I:%M %p')}."]
 
     # Notes (real saved notes only)

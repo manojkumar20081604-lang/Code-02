@@ -621,10 +621,50 @@ def _observe_screen() -> str:
     return f"Visible windows:\n{wins}\n{shot}"
 
 
+def _ocr_image(path) -> str:
+    """Windows built-in OCR (en-US/en-GB ship with Windows 11) via
+    tools/ocr.ps1. No downloads. Returns recognized text or ''."""
+    import subprocess as _sp
+
+    script = settings.root / "tools" / "ocr.ps1"
+    if not script.is_file():
+        return ""
+    try:
+        proc = _sp.run(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+             "-File", str(script), str(path)],
+            capture_output=True, text=True, timeout=120)
+        if proc.returncode == 0:
+            return (proc.stdout or "").strip()
+    except Exception:
+        pass
+    return ""
+
+
+def _read_screen() -> str:
+    """Read the screen's TEXT via Windows OCR (works today, no model
+    download). She reads what's written; images/layout she still
+    cannot see — describe_screen is honest about that distinction."""
+    shots = settings.data_dir / "screenshots"
+    shots.mkdir(parents=True, exist_ok=True)
+    path = shots / datetime.now().strftime("read-%Y%m%d-%H%M%S.png")
+    try:
+        pag = _pyautogui()
+        pag.screenshot(str(path))
+    except Exception as exc:
+        return f"FAILED: screenshot failed ({exc})."
+    text = _ocr_image(path)
+    if not text:
+        return (f"Screenshot saved to {path}, but no readable text was found "
+                "(blank/dark screen, or OCR unavailable).")
+    return f"Screen text (OCR): {text[:1500]}"
+
+
 def _describe_screen(question: str = "") -> str:
     """Vision hook: screenshot -> model description when configured
-    (CODE02_VISION_MODEL via Ollama). Honest when none is set —
-    never fabricates a description. No model is downloaded."""
+    (CODE02_VISION_MODEL via Ollama). Without a vision model she
+    falls back to OCR text-reading — honest, never fabricated.
+    No model is downloaded."""
     import base64 as _b64
 
     shots = settings.data_dir / "screenshots"
@@ -637,9 +677,14 @@ def _describe_screen(question: str = "") -> str:
         return f"FAILED: screenshot failed ({exc})."
     model = (getattr(settings, "vision_model", "") or "").strip()
     if not model:
+        ocr_text = _ocr_image(path)
+        if ocr_text:
+            return (f"I can't see images yet (no vision model), but I can read "
+                    f"the screen text: {ocr_text[:1200]}")
         return (f"Screenshot saved to {path} ({path.stat().st_size // 1024} KB). "
-                "No vision model configured — set CODE02_VISION_MODEL (e.g. llava) "
-                "and I can describe it. I won't guess what's on screen.")
+                "No vision model configured and no readable text found — "
+                "set CODE02_VISION_MODEL (e.g. llava) for image understanding. "
+                "I won't guess what's on screen.")
     try:
         import httpx as _httpx
 
@@ -1352,6 +1397,9 @@ def builtin_tools(memory, journal_dir: Path | None = None) -> list[Tool]:
         Tool("observe_screen", "Observe the screen: list visible windows and take a fresh screenshot (paths/titles only, no guessing).",
              {"type": "object", "properties": {}}, Permission.SAFE, _observe_screen,
              short_description="observe screen", timeout=30.0),
+        Tool("read_screen", "Read the text currently on screen using Windows OCR (no downloads). Use for 'what is on my screen', 'read my screen'.",
+             {"type": "object", "properties": {}}, Permission.SAFE, _read_screen,
+             short_description="read screen text (OCR)", timeout=120.0),
         Tool("describe_screen", "Describe the current screen with the configured vision model (CODE02_VISION_MODEL). Honest error when none is configured.",
              {"type": "object",
               "properties": {"question": {"type": "string"}}, "required": []},

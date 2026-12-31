@@ -842,15 +842,10 @@ class HudWindow(QMainWindow):
 
     def _greet_on_boot(self) -> None:
         try:
-            name = ""
-            try:
-                name = (self.agent.memory.list_facts().get("name") or "").strip()
-            except Exception:
-                name = ""
-            greeting = (f"Hello {name}, my lord. I am 02. All systems online. "
-                        "Say the word, and I am yours.") if name else (
-                "Hello, my lord. I am 02. All systems online. "
-                "Say the word, and I am yours.")
+            # User preference (2026-12-30): NEVER address by name —
+            # always just "my lord". Facts stay stored for Q&A only.
+            greeting = ("Hello, my lord. I am 02. All systems online. "
+                        "Say the word, and I am yours.")
             self._set_caption(greeting)
             self._enqueue_speech(greeting)
             self.voice.debug(f"boot greeting: {greeting!r}")

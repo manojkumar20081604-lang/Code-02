@@ -70,9 +70,12 @@ def test_fast_path_identity_and_greeting(memory):
     router = ProviderRouter.from_settings(mock_settings())
     agent = Orchestrator(memory, registry, router, Blueprint.default(mock_settings()))
     assert agent.run("who are you", session="t") == "I am 02."
-    assert "Hello boss" in agent.run("hello", session="t")
+    assert "Hello, my lord" in agent.run("hello", session="t")
+    # User preference: NEVER address by name, even when a name fact exists.
     memory.remember_fact("name", "Manoj")
-    assert "Hello Manoj" in agent.run("hello", session="t")
+    greeting = agent.run("hello", session="t")
+    assert "Hello, my lord" in greeting, greeting
+    assert "Manoj" not in greeting, greeting
     assert "Anytime" in agent.run("thank you", session="t")
 
 

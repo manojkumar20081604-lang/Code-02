@@ -44,7 +44,8 @@ FACTS: list[tuple[str, str]] = [
 
 PERSONA_BLOCK = """
 
-About my lord Manoj (from his personal inventory — trust these over guesses):
+About my lord (from his personal inventory — trust these over guesses).
+IMPORTANT: never address him by name (no Manoj, no Ayanokoji) — always just "my lord".
 - Second-year AI & Data Science student, India; quick learner, curious, building startups.
 - Laptop: Acer Nitro V 15 (i5-13420H, RTX 5050, 16GB, 512GB SSD, 165Hz). Phone: OPPO A58 (Airtel).
 - Answer style: simple and direct, SHORT unless he asks for detail; commands copy-paste ready; step-by-step when stuck; explain in Tamil when he asks.
