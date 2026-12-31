@@ -633,9 +633,11 @@ def _ocr_image(path) -> str:
         proc = _sp.run(
             ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
              "-File", str(script), str(path)],
-            capture_output=True, text=True, timeout=120)
-        if proc.returncode == 0:
-            return (proc.stdout or "").strip()
+            capture_output=True, text=False, timeout=120)
+        if proc.returncode == 0 and proc.stdout:
+            # PowerShell emits UTF-8; decoding as cp1252 crashes on
+            # smart quotes/₹/emoji in OCR text (live UnicodeDecodeError).
+            return proc.stdout.decode("utf-8", errors="replace").strip()
     except Exception:
         pass
     return ""

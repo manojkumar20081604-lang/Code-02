@@ -318,6 +318,24 @@ def classify_intent(text: str) -> Intent:
             "stop music", "stop song", "stop the music", "stop playing"):
         return Intent(kind="stop_music", raw=raw)
 
+    # --- screen / running-apps observation (before search/play):
+    # 'can you see what are things in my desktop now',
+    # 'what apps are running now', 'just describe it' (after a screen
+    # question). Without this, Qwen hallucinates a scene description
+    # instead of checking (live log 2026-12-30).
+    if re.search(r"\b(screen|desktop|display)\b", low) and \
+            re.search(r"\b(see|look|show|read|describe|what|which|tell)\b", low):
+        # 'read my screen' explicitly wants OCR text; generic 'see what
+        # is on my desktop' wants windows + text.
+        if re.search(r"\bread\b", low):
+            return Intent(kind="read_screen", raw=raw)
+        return Intent(kind="observe_screen", raw=raw)
+    if re.search(r"\b(applications?|apps?|programs?)\b", low) and \
+            re.search(r"\b(running|active|open|now|currently|list)\b", low):
+        return Intent(kind="list_running", raw=raw)
+    if re.search(r"\bjust describe it\b", low) or re.search(r"\bdescribe (it|what you see|the screen)\b", low):
+        return Intent(kind="describe_screen", raw=raw)
+
     # --- search (before play/open: 'search for anime songs' must
     # search, not play; 'search youtube for X' opens YouTube search) ---
     search_intent = _search_request(low)

@@ -499,6 +499,30 @@ class Orchestrator:
             return self._search_reply(intent, session, epoch)
         if intent.kind == "stop_music":
             return self._run_tool("stop_music", {}, session, epoch)
+        if intent.kind == "observe_screen":
+            result = self._run_tool("observe_screen", {}, session, epoch)
+            clean = re.sub(r"^(done|unverified|failed|ask|started):\s*", "", result or "").strip()
+            return clean if clean else "I couldn't check the screen right now."
+        if intent.kind == "read_screen":
+            result = self._run_tool("read_screen", {}, session, epoch)
+            clean = re.sub(r"^(done|unverified|failed|ask|started):\s*", "", result or "").strip()
+            # Spoken screen text must stay short — full OCR is long.
+            text = clean
+            if len(text) > 700:
+                text = text[:700].rsplit(" ", 1)[0] + "…"
+            return text if text else "I couldn't read any text on the screen."
+        if intent.kind == "describe_screen":
+            result = self._run_tool("describe_screen", {}, session, epoch)
+            clean = re.sub(r"^(done|unverified|failed|ask|started):\s*", "", result or "").strip()
+            return clean if clean else "I can't describe the screen right now."
+        if intent.kind == "list_running":
+            result = self._run_tool("list_windows", {}, session, epoch)
+            clean = re.sub(r"^(done|unverified|failed|ask|started):\s*", "", result or "").strip()
+            lines = [l.strip("- ").strip() for l in clean.splitlines() if l.strip()]
+            if not lines:
+                return "No application windows are visible right now."
+            joined = "; ".join(lines[:12])
+            return f"Running now: {joined}." + (f" And {len(lines) - 12} more." if len(lines) > 12 else "")
         if intent.kind == "close" and intent.app:
             return self._run_tool("close_app", {"name": intent.app}, session, epoch)
         if intent.kind == "play" and intent.query:

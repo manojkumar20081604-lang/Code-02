@@ -368,6 +368,26 @@ def test_empty_tool_calls_do_not_burn_steps(memory):
     assert router.calls == 1, router.calls  # no step-burning retries
 
 
+def test_screen_and_running_apps_intents_live_phrases():
+    """Live 2026-12-30: 'can you see what are things in my desktop
+    now?', 'what applications are running now?', 'just describe it'
+    hallucinated scenes instead of checking. Must route to tools."""
+    assert classify_intent(
+        "Hi there, can you see what are things in my desktop now?"
+    ).kind == "observe_screen"
+    assert classify_intent(
+        "Oh, can you see what all the applications are running in my system now?"
+    ).kind in ("list_running", "observe_screen")
+    assert classify_intent(
+        "Yeah, all applications, list out all the applications is now active."
+    ).kind == "list_running"
+    assert classify_intent("Just describe it.").kind == "describe_screen"
+    assert classify_intent("Read my screen.").kind == "read_screen"
+    # Ordinary questions must not be hijacked
+    assert classify_intent("What is the time?").kind == "chat"
+    assert classify_intent("What do you think about anime?").kind == "chat"
+
+
 def test_intent_path_executes_open_before_llm(memory):
     """Deterministic-first: open intents execute via tool registry
     without touching the LLM router."""
