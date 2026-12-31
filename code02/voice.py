@@ -1143,13 +1143,16 @@ class VoiceEngine:
             return False
 
     def tts_chain(self) -> list[str]:
-        """Ordered TTS backends for the configured CODE02_TTS mode."""
+        """Ordered TTS backends (Real Human Companion spec order):
+        Edge (primary) -> Kokoro (local neural) -> Piper (fast offline)
+        -> pyttsx3 (last resort). Fallback only on failure — never all
+        engines at once."""
         mode = getattr(self.cfg, "tts_backend", "auto")
         return {
-            "edge": ["edge", "piper", "pyttsx3"],
+            "edge": ["edge", "kokoro", "piper", "pyttsx3"],
             "piper": ["piper", "kokoro", "pyttsx3"],
             "kokoro": ["kokoro", "piper", "pyttsx3"],
-        }.get(mode, ["edge", "piper", "kokoro", "pyttsx3"])
+        }.get(mode, ["edge", "kokoro", "piper", "pyttsx3"])
 
     def speak(self, text: str, stop_event: threading.Event | None = None) -> bool:
         """Synthesize (chain) + play; pyttsx3 fallback. stop_event

@@ -1,0 +1,21 @@
+{
+  "assistant_name": "02",
+  "language": "en",
+  "accent": "neutral",
+  "personality": "balanced_companion",
+  "hybrid_mode": true,
+  "wake_word": "Hey 02",
+  "tts": {
+    "primary": "edge",
+    "primary_voice": "en-US-JennyNeural",
+    "fallback": "kokoro",
+    "secondary_fallback": "piper",
+    "streaming": true
+  },
+  "speech": {
+    "sentence_streaming": true,
+    "natural_pauses": true,
+    "interruptible": true,
+    "voice_speed": "natural"
+  }
+}

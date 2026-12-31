@@ -97,9 +97,11 @@ class Settings:
     # STT backend: auto (faster-whisper -> vosk) | faster-whisper | vosk
     stt_backend: str = field(default_factory=lambda: _env("CODE02_STT_BACKEND", "auto").lower())
     whisper_model: str = field(default_factory=lambda: _env("CODE02_WHISPER_MODEL", "base.en"))
-    # TTS chain: auto (edge -> piper -> kokoro-onnx -> pyttsx3) | edge | piper | kokoro
+    # TTS chain (Real Human Companion spec): edge -> kokoro -> piper -> pyttsx3.
+    # Default voice: en-US-JennyNeural (neutral English). Emma stays
+    # available via CODE02_EDGE_VOICE=en-GB-EmmaNeural etc.
     tts_backend: str = field(default_factory=lambda: _env("CODE02_TTS", "auto").lower())
-    edge_voice: str = field(default_factory=lambda: _env("CODE02_EDGE_VOICE", "en-US-EmmaNeural"))
+    edge_voice: str = field(default_factory=lambda: _env("CODE02_EDGE_VOICE", "en-US-JennyNeural"))
     kokoro_voice: str = field(default_factory=lambda: _env("CODE02_KOKORO_VOICE", "af_heart"))
     # Seconds after a voice command during which the next utterance needs
     # no wake word (conversational follow-up). 0 disables.
