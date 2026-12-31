@@ -292,6 +292,16 @@ class Orchestrator:
             self._macro_recorder = MacroRecorder(memory)
         except Exception:
             self._macro_recorder = None
+        # Background fact extraction (OpenJarvis MemoryService pattern):
+        # durable facts distilled by Qwen AFTER the turn, never on-path.
+        self._fact_service = None
+        try:
+            from .fact_extract import FactExtractionService
+
+            self._fact_service = FactExtractionService(memory, router)
+            self._fact_service.start()
+        except Exception:
+            self._fact_service = None
 
     # -- events ---------------------------------------------------------
     def _state(self, state: str) -> None:
@@ -337,6 +347,12 @@ class Orchestrator:
         memory.add_message(session, "assistant", reply)
         self._index_semantic(session, user_text, "user", user_msg_id)
         self._index_semantic(session, reply, "assistant", None)
+        # Background fact extraction (never blocks the reply).
+        if self._fact_service is not None:
+            try:
+                self._fact_service.submit(user_text, reply)
+            except Exception:
+                pass
         self._state("IDLE")
         self.on_event("reply", reply)
         return reply
