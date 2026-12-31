@@ -111,12 +111,23 @@ class EmbeddingClient:
             if time.monotonic() < self._circuit_open_until:
                 raise VectorMemoryUnavailable("embeddings circuit open (recent failures; failing fast)")
         try:
-            resp = httpx.post(
-                f"{self.host}/api/embeddings",
-                json={"model": self.model, "prompt": text},
-                timeout=self.timeout,
-            )
-            resp.raise_for_status()
+            try:
+                resp = httpx.post(
+                    f"{self.host}/api/embeddings",
+                    json={"model": self.model, "prompt": text},
+                    timeout=self.timeout,
+                )
+                resp.raise_for_status()
+            except httpx.TimeoutException:
+                # Cold model load can exceed 6s under CPU load (measured
+                # 11.3s first embed, then 2.2s warm). One patient retry
+                # absorbs the load; stead-state turns stay fast.
+                resp = httpx.post(
+                    f"{self.host}/api/embeddings",
+                    json={"model": self.model, "prompt": text},
+                    timeout=30.0,
+                )
+                resp.raise_for_status()
             vec = (resp.json() or {}).get("embedding") or []
         except httpx.HTTPError as exc:
             with self._lock:

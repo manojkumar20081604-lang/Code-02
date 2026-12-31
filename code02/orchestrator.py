@@ -728,8 +728,16 @@ class Orchestrator:
                     skill_block += skill_prompt_block(_sk)
         except Exception:
             skill_block = ""
+        # Personal persona (Path-B 'training': inventory facts + style).
+        try:
+            from .personal import PERSONA_BLOCK
+
+            _persona = PERSONA_BLOCK
+        except Exception:
+            _persona = ""
         system_content = (self.blueprint.system_prompt + "\n\n"
                           + self.memory.facts_prompt_block()
+                          + _persona
                           + self._semantic_context(session, user_text)
                           + skill_block)
         messages: list[dict] = [

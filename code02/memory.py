@@ -179,7 +179,7 @@ class Memory:
             rows = conn.execute("SELECT key, value FROM facts ORDER BY key").fetchall()
         return {r["key"]: r["value"] for r in rows}
 
-    def facts_prompt_block(self, limit: int = 12) -> str:
+    def facts_prompt_block(self, limit: int = 40) -> str:
         facts = list(self.list_facts().items())[:limit]
         if not facts:
             return "Known facts about the user: (none stored yet)"
